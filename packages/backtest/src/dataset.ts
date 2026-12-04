@@ -10,7 +10,10 @@ const safePath = z.string().min(1).refine(
 
 const taskSchema = z.object({
   id: z.string().min(1),
+  // A local path or a git URL; it is cloned as given.
   repo: z.string().min(1),
+  // owner/name for SURROGENT_REPO (repo-matched profiles), when repo is not a GitHub URL.
+  slug: z.string().regex(/^[A-Za-z0-9_][A-Za-z0-9_.-]*\/[A-Za-z0-9_.-]+$/, 'must be owner/name').optional(),
   base: z.string().regex(/^[0-9a-f]{40}$/, 'must be a full 40-hex sha'),
   fix: z.string().regex(/^[0-9a-f]{40}$/, 'must be a full 40-hex sha'),
   issue: z.string().min(1),

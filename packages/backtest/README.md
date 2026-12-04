@@ -6,7 +6,8 @@ Replays merged PRs against the skill. Task files are YAML, one task per file, in
 | Field | Required | Meaning |
 | --- | --- | --- |
 | `id` | yes | Unique task id. |
-| `repo` | yes | Git URL, `owner/name` or local path of the repo. For a URL or `owner/name`, the skill gets `owner/name` as `SURROGENT_REPO`, so repo-matched org and program profiles apply (the snapshot has no remote). A local path gives no repo identity. |
+| `repo` | yes | Local path or git URL of the repo; it is cloned as given (a relative path is relative to the current folder). |
+| `slug` | no | `owner/name` of the repo, passed to the skill as `SURROGENT_REPO` so repo-matched org and program profiles apply (the snapshot has no remote). Without it, `owner/name` is taken from `repo` only when that is a GitHub URL (`https://github.com/o/n`, `git@github.com:o/n.git`, `ssh://git@github.com/o/n`); otherwise the skill gets no repo identity. |
 | `base` | yes | Commit the PR was based on. The skill sees a history-free snapshot of it. |
 | `fix` | yes | Merged fix commit. Hidden tests come from here. |
 | `issue` | yes | Task text given to the skill. |
@@ -17,7 +18,7 @@ Replays merged PRs against the skill. Task files are YAML, one task per file, in
 | `profiles` | no | Profile names to apply (`a-z`, `0-9`, `.`, `_`, `-`). Passed to the skill in the prompt as `Use profiles: a, b`. |
 
 `validateTask` requires the hidden tests to fail on the base snapshot and pass on the fix snapshot.
-Commands run through `skill/surrogent/scripts/run-checks.sh` (credential sandbox).
+Commands run through `skill/surrogent/scripts/run-checks.sh` (the checks sandbox).
 `settings/backtest-settings.json` holds the deny rules; `fillSettings(cacheDir)` fills in the cache path.
 
 ## Running

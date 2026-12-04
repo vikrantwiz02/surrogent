@@ -76,13 +76,18 @@ export function buildSettings(cacheDir: string): { permissions: { allow: string[
     allow: [...new Set([...(s.permissions?.allow ?? []), ...ALLOWED_TOOLS])] } };
 }
 
-/** owner/name from "owner/name", an https or ssh URL; undefined for a local path. */
+/**
+ * owner/name from a GitHub URL (https, ssh:// or git@); undefined for anything else. A plain
+ * "owner/name" is not parsed: repo is cloned as given, so it is a relative local path there.
+ */
 export function repoSlug(repo: string): string | undefined {
-  const slug = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
-  if (slug.test(repo) && !repo.startsWith('.')) return repo;
-  if (!/^(https?:\/\/|ssh:\/\/|git@)/.test(repo)) return undefined;
-  const m = /[:/]([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(\.git)?\/?$/.exec(repo);
+  const m = /^(?:https?:\/\/(?:[^@/]+@)?github\.com\/|ssh:\/\/git@github\.com\/|git@github\.com:)([A-Za-z0-9_][A-Za-z0-9_.-]*\/[A-Za-z0-9_.-]+?)(?:\.git)?\/?$/.exec(repo);
   return m ? m[1] : undefined;
+}
+
+/** SURROGENT_REPO for a task: its explicit slug, else owner/name parsed from a GitHub URL. */
+export function taskSlug(task: BacktestTask): string | undefined {
+  return task.slug ?? repoSlug(task.repo);
 }
 
 /** The prompt for one task: the issue, plus the task's profiles when it names any. */
@@ -199,7 +204,7 @@ export async function runTask(task: BacktestTask, opts: RunOptions): Promise<Run
   const ghDir = mkdtempSync(join(tmpdir(), 'surrogent-gh-'));
   const shimDir = mkdtempSync(join(tmpdir(), 'surrogent-shim-'));
   writeFileSync(join(shimDir, 'gh'), '#!/bin/sh\necho "gh is disabled in the surrogent backtest" >&2\nexit 1\n', { mode: 0o755 });
-  const env = buildEnv(process.env, { runDir, ghConfigDir: ghDir, home: opts.home, shimDir, repo: repoSlug(task.repo) });
+  const env = buildEnv(process.env, { runDir, ghConfigDir: ghDir, home: opts.home, shimDir, repo: taskSlug(task) });
   // Variadic flags (--add-dir, --mcp-config) are each followed by another flag.
   const args = ['-p', buildPrompt(task),
     '--output-format', 'stream-json', '--verbose', '--permission-mode', 'acceptEdits', '--settings', settingsPath,

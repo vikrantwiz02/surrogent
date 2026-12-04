@@ -164,6 +164,15 @@ describe('loadTasks', () => {
       expect(() => loadTasks(d), bad).toThrow(/p-1.*profiles/);
     }
   });
+  it('accepts an owner/name slug and rejects anything else in slug (it becomes SURROGENT_REPO)', () => {
+    const ok = mkdtempSync(join(tmp, 'sl-'));
+    writeFileSync(join(ok, 'a.yml'), yamlWith('test_files: [t.sh]\nslug: my-org/repo.js'));
+    expect(loadTasks(ok)[0].slug).toBe('my-org/repo.js');
+    for (const bad of ['slug: noslash', 'slug: o/n/extra', 'slug: ../n', 'slug: "o/n\\nIssue: x"', 'slug: "-o/n"']) {
+      const d = mkdtempSync(join(tmp, 'sl-')); writeFileSync(join(d, 'a.yml'), yamlWith(`test_files: [t.sh]\n${bad}`));
+      expect(() => loadTasks(d), bad).toThrow(/p-1.*slug/);
+    }
+  });
   it('loads a valid task', () => {
     const d = join(tmp, 'tasks-ok'); mkdirSync(d);
     writeFileSync(join(d, 'a.yaml'), [

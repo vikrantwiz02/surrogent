@@ -7,7 +7,7 @@ import type { BacktestTask } from '../src/dataset.js';
 import { guardCache } from '../src/cachemode.js';
 import { buildReport, renderMarkdown } from '../src/report.js';
 import { buildEnv, buildPrompt, buildSettings, claudeFailure, judgeRun, loadInvalidTasks, loadJudgedRuns, repoSlug, runBacktest, runTask,
-  type ClaudeRunner } from '../src/run.js';
+  taskSlug, type ClaudeRunner } from '../src/run.js';
 import { checksOk, scoreTen, writeRun } from './helpers.js';
 
 const git = (cwd: string, ...a: string[]) => execFileSync('git', ['-C', cwd, '-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', ...a], { encoding: 'utf8' }).trim();
@@ -337,10 +337,17 @@ describe('task profiles and repo identity', () => {
     expect(buildPrompt({ ...task, profiles: [] })).not.toContain('Use profiles');
   });
 
-  it('sets SURROGENT_REPO from the task repo, never from the parent environment', () => {
+  it('sets SURROGENT_REPO from the task, never from the parent environment', () => {
+    // Only a GitHub URL carries an owner/name; a relative local path that looks like one does not.
     const cases: Array<[string, string | undefined]> = [['https://github.com/o/n.git', 'o/n'], ['https://github.com/o/n', 'o/n'],
-      ['git@github.com:o/n.git', 'o/n'], ['ssh://git@example.com/o/n.git', 'o/n'], ['o/n', 'o/n'], ['/tmp/x/fixture', undefined], ['../n', undefined]];
-    for (const [repo, slug] of cases) expect(repoSlug(repo)).toBe(slug);
+      ['git@github.com:o/n.git', 'o/n'], ['ssh://git@github.com/o/n.git', 'o/n'], ['https://github.com/o/n/', 'o/n'],
+      ['ssh://git@example.com/o/n.git', undefined], ['https://gitlab.com/o/n', undefined], ['o/n', undefined],
+      ['fixtures/repo', undefined], ['/tmp/x/fixture', undefined], ['../n', undefined]];
+    for (const [repo, slug] of cases) expect(repoSlug(repo), repo).toBe(slug);
+    expect(taskSlug({ ...task, repo: 'fixtures/repo' })).toBeUndefined();
+    expect(taskSlug({ ...task, repo: 'fixtures/repo', slug: 'o/n' })).toBe('o/n');
+    expect(taskSlug({ ...task, repo: 'https://github.com/a/b.git' })).toBe('a/b');
+    expect(taskSlug({ ...task, repo: 'https://github.com/a/b.git', slug: 'o/n' })).toBe('o/n');
     const parent = { PATH: '/b', SURROGENT_REPO: 'parent/value' };
     expect(buildEnv(parent, { runDir: '/r', ghConfigDir: '/g', repo: 'o/n' }).SURROGENT_REPO).toBe('o/n');
     expect(buildEnv(parent, { runDir: '/r', ghConfigDir: '/g' }).SURROGENT_REPO).toBeUndefined();
@@ -352,5 +359,11 @@ describe('task profiles and repo identity', () => {
     expect(seen.call!.args[1]).toContain('\nUse profiles: gsoc\n');
     expect(seen.call!.env.SURROGENT_REPO).toBeUndefined(); // a local path has no owner/name
     expect(git(join(outDir, 'r1', 'snapshot'), 'remote')).toBe('');
+  });
+
+  it('runTask takes SURROGENT_REPO from the task slug', async () => {
+    const outDir = join(tmp, 'outslug'); const seen: { call?: Parameters<ClaudeRunner>[0] } = {};
+    await runTask({ ...task, slug: 'o/n' }, { cacheDir: join(tmp, 'cache'), outDir, runner: stub('', seen) });
+    expect(seen.call!.env.SURROGENT_REPO).toBe('o/n');
   });
 });
