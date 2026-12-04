@@ -1,5 +1,6 @@
+import { spawnSync } from 'node:child_process';
 import { execa } from 'execa';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, openSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -161,6 +162,18 @@ describe('surrogent-brain cli', () => {
     expect(JSON.parse(r.stdout)[0].kind).toBe('secret');
     const ok = await run(e, ['check-diff'], { input: '+++ b/f.txt\n+hello\n' });
     expect(ok.exitCode).toBe(0);
+  });
+
+  it('check-text and check-diff exit 2 when stdin cannot be read', async () => {
+    const e = withPath(setup());
+    const fd = openSync(e.root, 'r'); // a directory fd: reading it fails with EISDIR
+    for (const cmd of ['check-text', 'check-diff']) {
+      const r = spawnSync('node', [cli, cmd], { stdio: [fd, 'pipe', 'pipe'], encoding: 'utf8', env: e.env, cwd: e.home });
+      expect(r.status).toBe(2);
+      expect(r.stdout).toBe('');
+      expect(r.stderr).toContain('Cannot read stdin');
+      expect(r.stderr.trim().split('\n')).toHaveLength(1);
+    }
   });
 
   it('escape prints an EscapeReport and exits 0', async () => {

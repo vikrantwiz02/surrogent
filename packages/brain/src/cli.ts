@@ -45,10 +45,12 @@ function resolveConfig(explicit?: string): Config {
 }
 
 function readStdin(): string {
+  if (process.stdin.isTTY) throw new BadInput('no input: pass --file or pipe text on stdin');
   try {
     return readFileSync(0, 'utf8');
-  } catch {
-    return '';
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'EOF') return '';
+    throw new BadInput(`Cannot read stdin: ${(e as Error).message}`);
   }
 }
 
