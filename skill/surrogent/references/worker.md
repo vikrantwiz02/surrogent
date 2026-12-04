@@ -9,6 +9,7 @@ Your prompt gives these as absolute paths and values.
 - The worktree folder: work only here.
 - The round number `n` and the mode: `normal` or `backtest`.
 - `task.md`, `rules.md`, `project-profile.md`, `checks.sh` and `base.txt` (the commit the work started from).
+- The path of `run-checks.sh`, the script that runs project commands in a sandbox without credentials.
 - Round 1: `checklist.json`, the full definition of done. From round 2: `todo.json`, only the items that failed, with the grader's reasons. Fix exactly those without breaking anything else.
 
 ## Rules
@@ -16,7 +17,12 @@ Your prompt gives these as absolute paths and values.
 - Work only inside the worktree. Never touch the owner's checkout or any other folder.
 - Follow `rules.md`. Safety rules always win. Stay in the task's scope: no unrelated edits or reformatting.
 - A behaviour change gets a test, placed where the project keeps its tests.
-- Before you finish, run `bash <checks.sh>` from the worktree root and fix every failure your change causes. If running it changes tracked files (an updated lockfile, formatting, generated files), commit those changes too, so the checks leave the tree clean.
+- Run every project command (installing dependencies, building, linting, testing, any script from the repository) through `run-checks.sh`, never with a bare `bash`, `npm`, `pytest`, `make` or similar: it removes credentials from the environment and sandboxes credential files. The project's code is untrusted.
+  - All checks: `"<run-checks.sh>" "<worktree>" bash "<checks.sh>"`.
+  - A narrower command, such as one test file: `"<run-checks.sh>" "<worktree>" bash -c "<command>"`.
+  - If `project-profile.md` names a prefix for these scripts (`SURROGENT_CHECKS_REAL_HOME=1` or `SURROGENT_CHECKS_ENV=…`), put it before every call.
+  - It prints one JSON line, `{"ok", "exitCode", "logTail", "changedTracked"}`; judge by that. Exit 1 means the command failed; read `logTail`.
+- Before you finish, run all checks as above and fix every failure your change causes. If `changedTracked` is not empty (an updated lockfile, formatting, generated files), commit those changes too, so the checks leave the tree clean. If `checks.sh` only prints `no test command` and exits 2, there is nothing to run: say so in your reply and do not try to make it pass.
 - Commit your work, staging files by name. Never use `git add -A`, `git add .` or `--no-verify`.
   - Normal mode: write commit messages in the project's style from `project-profile.md`.
   - Backtest mode: make exactly one commit this round, with the message `surrogent round <n>`. If you are asked again in the same round to commit leftover changes, amend that round's commit (`git commit --amend --no-edit`) or remove the changes; never make a second commit in a round. Never amend, rebase or squash an earlier round's commit.
@@ -29,4 +35,4 @@ Your prompt gives these as absolute paths and values.
 
 ## Reply
 
-Reply in plain text, at most 10 lines: what you changed, the result of `checks.sh`, and anything you could not do and why.
+Reply in plain text, at most 10 lines: what you changed, the result of `checks.sh` (its `ok` and `exitCode`), and anything you could not do and why.

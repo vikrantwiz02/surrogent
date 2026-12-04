@@ -49,6 +49,8 @@ export function scoreRound(items: ChecklistItem[], results: ItemResult[]): Round
     else if (i.gate) gatesPassed = false;
   }
   let score = total === 0 ? 0 : Math.round((passed / total) * 100) / 10;
+  // Rounding must never turn a failed or missing item into a 10 (999/1000 rounds to 10.0).
+  if (failed.length > 0 || missing.length > 0) score = Math.min(score, 9.9);
   if (!gatesPassed) score = Math.min(score, 6);
   return { score, gatesPassed, failed, missing };
 }

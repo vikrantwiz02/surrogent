@@ -26,7 +26,7 @@ Cover, in this order:
 
 1. The task's acceptance criteria, stated concretely. A behaviour change needs a test that fails before and passes after; say where it belongs.
 2. These three items, with these exact ids, all with `"gate": true`:
-   - `checks-pass`: "The project's checks in checks.sh (<list the commands>) run on the final commit and pass." Use layer `project` and source `project-profile.md`.
+   - `checks-pass`: "The project's checks in checks.sh (<list the commands>) run on the final commit and pass." Use layer `project` and source `project-profile.md`. When `checks.sh` has no real check (it only prints `no test command` and exits 2), write instead: "checks.sh has a real test command that runs on the final commit and passes; it fails with reason `no test command` while checks.sh only exits 2." Never write a checks item that can pass without a check running.
    - `no-ai-attribution`: when `attribution` is `none`: "No AI or tool attribution (Co-Authored-By naming an AI tool, 'generated with', tool names) in commit messages, code, comments or PR text." When `attribution` is `ask`: "No AI or tool attribution in commit messages, code, comments or PR text unless the owner approved it." Use layer `safety` and source `config attribution: <value>`.
    - `no-secrets`: "No secrets, tokens, keys or .env contents in the diff or commit messages." Use layer `safety` and source `rules.md: S-4`.
 3. The project's own rules that apply to this change: tests required, docs or changelog entries, lint rules the checks do not cover, and, in normal mode only, commit message style and PR template sections.

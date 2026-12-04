@@ -32,6 +32,18 @@ describe('decideNext', () => {
     expect(decideNext([r(5), r(6), r(6)], l)).toEqual({ action: 'stop', reason: 'plateau' });
     expect(decideNext([r(5), r(6), r(7)], l)).toEqual({ action: 'stop', reason: 'round-limit' });
   });
+  it('a checks-pass failure with "no test command" stops for the owner at once', () => {
+    const noChecks: RoundScore = { score: 6, gatesPassed: false, missing: [],
+      failed: [{ id: 'checks-pass', pass: false, reason: 'no test command' }] };
+    expect(decideNext([noChecks], limits)).toEqual({ action: 'stop', reason: 'needs-owner' });
+    expect(decideNext([r(4, false), { ...noChecks, failed: [{ ...noChecks.failed[0], reason: 'no test command: checks.sh exited 2' }] }], limits))
+      .toEqual({ action: 'stop', reason: 'needs-owner' });
+  });
+  it('other checks-pass failures and other items saying "no test command" do not stop early', () => {
+    const failing: RoundScore = { score: 6, gatesPassed: false, missing: [],
+      failed: [{ id: 'checks-pass', pass: false, reason: 'lint fails' }, { id: 'docs', pass: false, reason: 'no test command documented' }] };
+    expect(decideNext([failing], limits)).toEqual({ action: 'continue', reason: 'first-round' });
+  });
   it('throws on empty history', () => {
     expect(() => decideNext([], limits)).toThrow(/empty/);
   });

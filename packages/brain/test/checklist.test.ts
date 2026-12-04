@@ -71,6 +71,17 @@ describe('scoreRound', () => {
     expect(s.gatesPassed).toBe(false);
     expect(s.score).toBeLessThanOrEqual(6);
   });
+  it('never rounds a failed item up to 10 (total weight 1000, one weight-1 failure)', () => {
+    const items = [item('g', 5, true), ...Array.from({ length: 198 }, (_, i) => item(`w${i}`, 5)),
+      ...Array.from({ length: 5 }, (_, i) => item(`o${i}`, 1))];
+    expect(items.reduce((a, i) => a + i.weight, 0)).toBe(1000);
+    const results = items.map(i => (i.id === 'o0' ? fail('o0') : pass(i.id)));
+    const s = scoreRound(items, results);
+    expect(s.gatesPassed).toBe(true);
+    expect(s.score).toBe(9.9);
+    expect(scoreRound(items, results.filter(r => r.id !== 'o0')).score).toBe(9.9); // missing, not failed
+    expect(scoreRound(items, items.map(i => pass(i.id))).score).toBe(10);
+  });
   it('throws on unknown result ids', () => {
     expect(() => scoreRound([item('a', 1, true)], [pass('a'), pass('zzz')])).toThrow(/zzz/);
   });

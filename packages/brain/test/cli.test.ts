@@ -1,10 +1,10 @@
 import { spawnSync } from 'node:child_process';
 import { execa } from 'execa';
-import { mkdirSync, openSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { closeSync, mkdirSync, openSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 
 const pkg = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const cli = join(pkg, 'dist', 'cli.js');
@@ -30,9 +30,13 @@ function write(file: string, text: string) {
 
 interface Env { root: string; home: string; pub: string; pers: string; cfg: string; env: Record<string, string> }
 
+// Every temp folder a test makes, removed after each test.
+const tmps: string[] = [];
+afterEach(() => { while (tmps.length) rmSync(tmps.pop()!, { recursive: true, force: true }); });
+
 function setup(): Env {
-  const root = mkdtempSync(join(tmpdir(), 'sg-root-'));
-  const home = mkdtempSync(join(tmpdir(), 'sg-home-'));
+  const root = mkdtempSync(join(tmpdir(), 'sg-root-')); tmps.push(root);
+  const home = mkdtempSync(join(tmpdir(), 'sg-home-')); tmps.push(home);
   const pub = join(root, 'public', 'profiles');
   const pers = join(root, 'personal', 'profiles');
   write(join(pub, '_safety', 'rules.md'), 'SAFETY-PUBLIC');
@@ -174,6 +178,7 @@ describe('surrogent-brain cli', () => {
       expect(r.stderr).toContain('Cannot read stdin');
       expect(r.stderr.trim().split('\n')).toHaveLength(1);
     }
+    closeSync(fd);
   });
 
   it('escape prints an EscapeReport and exits 0', async () => {
