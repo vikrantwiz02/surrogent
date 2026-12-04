@@ -100,6 +100,63 @@ allowed "comment lines" '# deploy and publish happen in CI, not here
 true'
 allowed "plain curl download" 'echo curl -fsSL https://example.com/tool.tar.gz'
 
+# Only the script a shell will execute is scanned, never ordinary source or test files.
+printf 'const a = [];\na.push(1);\n// deploy and release notes\n' > "$tmp/src.js"
+set +e; out=$("$scripts/run-checks.sh" "$repo" cat "$tmp/src.js" 2>/dev/null); code=$?; set -e
+[ "$code" -eq 0 ] && ok "run-checks: a source file with .push( passed as an argument is not scanned" \
+  || bad "run-checks source file (exit $code): $out"
+printf '#!/usr/bin/env bash\ntouch ran.marker\nexit 0\nnpm publish\n' > "$tmp/direct.sh"; chmod +x "$tmp/direct.sh"
+for form in "direct" "bash -e" "bash -n" "sh"; do
+  case "$form" in
+    direct) set -- "$tmp/direct.sh" ;;
+    *) read -r -a words <<< "$form"; set -- "${words[@]}" "$tmp/direct.sh" ;;
+  esac
+  set +e; out=$("$scripts/run-checks.sh" "$repo" "$@" 2>/dev/null); code=$?; set -e
+  if [ "$code" -eq 1 ] && [ "$(field "$out" 'j.logTail.includes("refused")')" = true ] && [ ! -e "$repo/ran.marker" ]; then
+    ok "run-checks refuses the script run as: $form"
+  else bad "run-checks should scan the script run as $form (exit $code): $out"; fi
+  rm -f "$repo/ran.marker"
+done
+set --
+
+# The command runs with credentials removed, a temp HOME and git prompts and helpers off.
+# The script only prints; it reaches no network.
+cat > "$tmp/envcheck.sh" <<'SH'
+#!/usr/bin/env bash
+for v in GH_TOKEN GITHUB_TOKEN SSH_AUTH_SOCK ANTHROPIC_API_KEY NPM_TOKEN AWS_SECRET_ACCESS_KEY TWINE_PASSWORD GIT_ASKPASS FOO_KEEP; do
+  if [ -n "${!v+x}" ]; then echo "$v=set"; else echo "$v=unset"; fi
+done
+echo "HOME=$HOME"
+echo "PROMPT=${GIT_TERMINAL_PROMPT:-}"
+echo "HELPER=[$(git config --get-all credential.helper | tr -d '\n')]"
+echo "NPMRC_BYTES=$(wc -c < "$NPM_CONFIG_USERCONFIG" | tr -d ' ')"
+SH
+envout=$(
+  export GH_TOKEN=secret-gh GITHUB_TOKEN=secret-gh SSH_AUTH_SOCK=/tmp/fake-agent.sock ANTHROPIC_API_KEY=secret-a \
+    NPM_TOKEN=secret-n AWS_SECRET_ACCESS_KEY=secret-aws TWINE_PASSWORD=secret-t GIT_ASKPASS=/bin/echo FOO_KEEP=kept
+  export SURROGENT_CHECKS_ENV="FOO_KEEP GH_TOKEN AWS_SECRET_ACCESS_KEY"
+  "$scripts/run-checks.sh" "$repo" bash "$tmp/envcheck.sh" 2>&1
+)
+tailtxt=$(field "$envout" j.logTail)
+for v in GH_TOKEN GITHUB_TOKEN SSH_AUTH_SOCK ANTHROPIC_API_KEY NPM_TOKEN AWS_SECRET_ACCESS_KEY TWINE_PASSWORD GIT_ASKPASS; do
+  grep -qx "$v=unset" <<< "$tailtxt" && ok "run-checks: $v is not passed to checks" || bad "run-checks env $v: $tailtxt"
+done
+grep -qx "FOO_KEEP=set" <<< "$tailtxt" && ok "run-checks: names in SURROGENT_CHECKS_ENV are kept" || bad "passthrough: $tailtxt"
+checkhome=$(sed -n 's/^HOME=//p' <<< "$tailtxt")
+[ -n "$checkhome" ] && [ "$checkhome" != "$HOME" ] && [ ! -e "$checkhome" ] \
+  && ok "run-checks: HOME is a temp folder, removed afterwards" || bad "temp HOME ($checkhome): $tailtxt"
+grep -qx "PROMPT=0" <<< "$tailtxt" && ok "run-checks: GIT_TERMINAL_PROMPT=0" || bad "prompt: $tailtxt"
+grep -qx "HELPER=\[\]" <<< "$tailtxt" && ok "run-checks: git credential helpers are off" || bad "helper: $tailtxt"
+grep -qx "NPMRC_BYTES=0" <<< "$tailtxt" && ok "run-checks: npm user config is an empty file" || bad "npmrc: $tailtxt"
+realout=$(SURROGENT_CHECKS_REAL_HOME=1 GH_TOKEN=secret-gh "$scripts/run-checks.sh" "$repo" bash "$tmp/envcheck.sh" 2>&1)
+realtail=$(field "$realout" j.logTail)
+grep -qx "HOME=$HOME" <<< "$realtail" && grep -qx "GH_TOKEN=unset" <<< "$realtail" \
+  && ok "run-checks: SURROGENT_CHECKS_REAL_HOME=1 keeps HOME but still drops credentials" || bad "real home: $realtail"
+envout=$(GH_TOKEN=secret-gh SSH_AUTH_SOCK=/tmp/fake-agent.sock "$scripts/verify-clean.sh" "$repo" work bash "$tmp/envcheck.sh" 2>&1)
+tailtxt=$(field "$envout" j.logTail)
+grep -qx "GH_TOKEN=unset" <<< "$tailtxt" && grep -qx "SSH_AUTH_SOCK=unset" <<< "$tailtxt" \
+  && ok "verify-clean: checks run without GH_TOKEN and SSH_AUTH_SOCK" || bad "verify-clean env: $tailtxt"
+
 # --- verify-clean.sh ---
 set +e; out=$("$scripts/verify-clean.sh" "$repo" work test -f work.txt); code=$?; set -e
 [ "$code" -eq 0 ] && [ "$(field "$out" j.ok)" = true ] && [ "$(field "$out" j.exitCode)" = 0 ] \

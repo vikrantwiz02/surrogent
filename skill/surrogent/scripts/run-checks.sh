@@ -4,14 +4,43 @@
 #   {"ok":true|false,"exitCode":n,"logTail":"last 80 lines of stdout and stderr",
 #    "changedTracked":["tracked files the command modified", ...]}
 # changedTracked is empty when <dir> is not a git work tree.
-#
-# Checks must stay local. Before running anything, every argument that is a file
-# (such as checks.sh) is scanned, skipping comment lines. If a line would act
-# outward (publish, deploy, release, upload, push, docker push, coverage upload,
-# gh, curl or wget writes, npm/pnpm publish, twine, cargo publish), nothing runs:
-# the JSON has ok false, exitCode 126 and a "refused" message.
-#
 # Exits 0 when the command passed, 1 when it failed or was refused, 2 on bad usage.
+#
+# Two layers keep checks local:
+#
+# 1. Tripwire (advisory). The script a shell will execute is scanned before anything
+#    runs: the file argument of bash/sh/zsh/dash/ksh (as in "bash checks.sh"), or the
+#    command itself when it is a "#!" script. Ordinary source or test files passed as
+#    arguments are never scanned. Comment lines are skipped. A line that names an
+#    outward step (publish, deploy, release, upload, push, docker push, coverage
+#    upload, gh, curl or wget writes, npm/pnpm publish, twine, cargo publish) refuses
+#    the run: ok false, exitCode 126, a "refused" message. A denylist is easy to get
+#    around (quoting, variables, make targets, npm scripts), so this only catches
+#    honest mistakes; it is not a security boundary.
+#
+# 2. Credential-free environment (limits the damage). The command runs with a clean
+#    environment: only PATH, LANG, LC_*, TERM, TMPDIR, CI, USER, LOGNAME, SHELL,
+#    toolchain locations (PNPM_HOME, NVM_DIR, VOLTA_HOME, JAVA_HOME, GOPATH, GOROOT,
+#    GOMODCACHE, GOCACHE, RUSTUP_HOME, PYENV_ROOT, VIRTUAL_ENV, CONDA_PREFIX) and the
+#    names listed in $SURROGENT_CHECKS_ENV (space-separated) are kept. Credentials are
+#    never kept, even when listed: GH_TOKEN, GITHUB_TOKEN, GH_ENTERPRISE_TOKEN,
+#    NPM_TOKEN, NODE_AUTH_TOKEN, TWINE_*, CARGO_REGISTRY_TOKEN, AWS_*,
+#    GOOGLE_APPLICATION_CREDENTIALS, SSH_AUTH_SOCK, GIT_ASKPASS, ANTHROPIC_API_KEY,
+#    and any name containing TOKEN, SECRET, PASSWORD or CREDENTIAL.
+#    Also set: GIT_TERMINAL_PROMPT=0; git credential helpers off (GIT_CONFIG_COUNT=1,
+#    credential.helper="", and GIT_CONFIG_NOSYSTEM=1 so a system-wide helper such as
+#    osxkeychain is not loaded); NPM_CONFIG_USERCONFIG = an empty file.
+#    HOME is a fresh temp folder, so file-based logins (~/.config/gh, ~/.npmrc,
+#    ~/.pypirc, ~/.cargo/credentials.toml, ~/.aws, ~/.docker/config.json, ~/.netrc,
+#    ~/.ssh) are out of reach. To keep toolchains working, credential-free caches
+#    and installs under the real home are passed by path when they exist and are not
+#    already set: PNPM_HOME, NVM_DIR, RUSTUP_HOME, PYENV_ROOT, GOPATH and the npm
+#    cache. CARGO_HOME is not passed, because it holds cargo's registry token; cargo
+#    downloads crates again instead. SURROGENT_CHECKS_REAL_HOME=1 keeps the real HOME
+#    for a toolchain that cannot cope (credentials in the environment are still
+#    removed).
+#    Network access itself is not blocked here; full isolation is left to the app's
+#    sandbox.
 set -uo pipefail
 
 if [ $# -lt 2 ] || [ ! -d "$1" ]; then
@@ -21,7 +50,8 @@ fi
 dir=$1; shift
 
 log=$(mktemp)
-trap 'rm -f "$log" "$log.tail"' EXIT
+fakehome=""
+trap 'rm -f "$log" "$log.tail"; [ -n "$fakehome" ] && rm -rf "$fakehome"' EXIT
 trap 'exit 130' INT TERM
 
 # emit <exit code> <changed files, one per line>: prints the JSON line from $log.
@@ -60,11 +90,33 @@ outward() {
   fi
 }
 
-# Scan every file argument (absolute, or relative to <dir>).
-for arg in "$@"; do
-  f=""
-  if [ -f "$arg" ]; then f=$arg; elif [ -f "$dir/$arg" ]; then f="$dir/$arg"; fi
-  [ -n "$f" ] || continue
+# script_to_scan <command...>: prints the script file a shell will execute, if any.
+script_to_scan() {
+  local cmd=$1 base; shift
+  base=${cmd##*/}
+  case "$base" in
+    bash|sh|zsh|dash|ksh)
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          --) shift; break ;;
+          -o|+o) [ $# -ge 2 ] || return 0; shift 2; continue ;;
+          -*c*|+*c*) [ "${1#--}" = "$1" ] && return 0; shift ;;
+          -*|+*) shift ;;
+          *) break ;;
+        esac
+      done
+      [ $# -gt 0 ] || return 0
+      if [ -f "$1" ]; then printf '%s' "$1"; elif [ -f "$dir/$1" ]; then printf '%s' "$dir/$1"; fi ;;
+    *)
+      local f=""
+      case "$cmd" in */*) if [ -f "$cmd" ]; then f=$cmd; elif [ -f "$dir/$cmd" ]; then f="$dir/$cmd"; fi ;; esac
+      [ -n "$f" ] && [ "$(head -c 2 "$f" 2>/dev/null)" = '#!' ] && printf '%s' "$f" ;;
+  esac
+  return 0
+}
+
+f=$(script_to_scan "$@")
+if [ -n "$f" ]; then
   n=0
   while IFS= read -r line || [ -n "$line" ]; do
     n=$((n + 1))
@@ -72,14 +124,56 @@ for arg in "$@"; do
     case "$trimmed" in ''|'#'*) continue ;; esac
     why=$(outward "$trimmed")
     if [ -n "$why" ]; then
-      msg="run-checks.sh: refused: $arg line $n acts outward ($why): $trimmed"
+      msg="run-checks.sh: refused: $f line $n acts outward ($why): $trimmed"
       echo "$msg" >&2
       printf '%s\nChecks may only build, lint, type-check and test locally. Remove that line.\n' "$msg" > "$log"
       emit 126 ""
       exit 1
     fi
   done < "$f"
+fi
+
+# --- credential-free environment ---
+denied() {
+  case "$1" in
+    GH_TOKEN|GITHUB_TOKEN|GH_ENTERPRISE_TOKEN|NPM_TOKEN|NODE_AUTH_TOKEN|TWINE_*|CARGO_REGISTRY_TOKEN|AWS_*) return 0 ;;
+    GOOGLE_APPLICATION_CREDENTIALS|SSH_AUTH_SOCK|GIT_ASKPASS|SSH_ASKPASS|ANTHROPIC_API_KEY) return 0 ;;
+    *TOKEN*|*SECRET*|*PASSWORD*|*CREDENTIAL*) return 0 ;;
+  esac
+  return 1
+}
+keep=(PATH LANG LC_ALL LC_CTYPE LC_MESSAGES TERM TMPDIR CI USER LOGNAME SHELL
+  PNPM_HOME NVM_DIR VOLTA_HOME JAVA_HOME GOPATH GOROOT GOMODCACHE GOCACHE RUSTUP_HOME
+  PYENV_ROOT VIRTUAL_ENV CONDA_PREFIX)
+# shellcheck disable=SC2206  # word-splitting the name list is intended
+keep+=(${SURROGENT_CHECKS_ENV:-})
+envargs=()
+for name in "${keep[@]}"; do
+  case "$name" in ''|*[!A-Za-z0-9_]*) continue ;; esac
+  denied "$name" && continue
+  if [ -n "${!name+x}" ]; then envargs+=("$name=${!name}"); fi
 done
+
+real_home=${HOME:-}
+if [ "${SURROGENT_CHECKS_REAL_HOME:-}" = "1" ] && [ -n "$real_home" ]; then
+  envargs+=("HOME=$real_home")
+else
+  fakehome=$(mktemp -d)
+  envargs+=("HOME=$fakehome")
+  # set_if_dir <name> <path>: pass a credential-free toolchain location by path.
+  set_if_dir() { if [ -z "${!1:-}" ] && [ -n "$real_home" ] && [ -d "$2" ]; then envargs+=("$1=$2"); fi; }
+  if [ -d "$real_home/Library/pnpm" ]; then set_if_dir PNPM_HOME "$real_home/Library/pnpm"
+  else set_if_dir PNPM_HOME "$real_home/.local/share/pnpm"; fi
+  set_if_dir NVM_DIR "$real_home/.nvm"
+  set_if_dir RUSTUP_HOME "$real_home/.rustup"
+  set_if_dir PYENV_ROOT "$real_home/.pyenv"
+  set_if_dir GOPATH "$real_home/go"
+  if [ -n "$real_home" ] && [ -d "$real_home/.npm" ]; then envargs+=("NPM_CONFIG_CACHE=$real_home/.npm"); fi
+fi
+: > "$log.npmrc"
+trap 'rm -f "$log" "$log.tail" "$log.npmrc"; [ -n "$fakehome" ] && rm -rf "$fakehome"' EXIT
+envargs+=(GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=credential.helper GIT_CONFIG_VALUE_0=
+  "NPM_CONFIG_USERCONFIG=$log.npmrc")
 
 is_git=0
 git -C "$dir" rev-parse --is-inside-work-tree >/dev/null 2>&1 && is_git=1
@@ -87,7 +181,7 @@ tracked() { git -C "$dir" status --porcelain --untracked-files=no 2>/dev/null; }
 before=""
 [ "$is_git" -eq 1 ] && before=$(tracked)
 
-(cd "$dir" && "$@") >"$log" 2>&1 </dev/null
+(cd "$dir" && exec env -i "${envargs[@]}" "$@") >"$log" 2>&1 </dev/null
 code=$?
 
 changed=""
