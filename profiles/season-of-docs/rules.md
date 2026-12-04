@@ -1,0 +1,12 @@
+# Google Season of Docs (season-of-docs) - latest published cycle: 2024 (no 2026 or 2027 cycle found)
+
+- Program status: the official About page describes the program in the past tense, listing 2019-2024 (mentorship 2019-2020, grant program 2021-2024); no 2025, 2026 or 2027 cycle is published. https://developers.google.com/season-of-docs/docs/about (checked 2026-12-05)
+- Program status: the official Introduction page lists the current phase as "Case studies published" and has no end, pause or new-cycle announcement. https://developers.google.com/season-of-docs/docs/ (checked 2026-12-05)
+- Eligibility (2021-2024 grant model): open source organizations applied with project proposals including a budget, timeline and metrics; accepted organizations received US$5,000-$15,000 and hired technical writers directly (technical writers were not direct program participants). https://developers.google.com/season-of-docs/docs/about (checked 2026-12-05)
+- Timeline: Not published as of 2026-12-05 for any upcoming cycle; the timeline page returned 404. https://developers.google.com/season-of-docs/docs/timeline (checked 2026-12-05)
+- Finding/claiming issues: Not published as of 2026-12-05. https://developers.google.com/season-of-docs/docs/about (checked 2026-12-05)
+- Contribution evaluation: Not published as of 2026-12-05. https://developers.google.com/season-of-docs/docs/about (checked 2026-12-05)
+- Proposal/application expectations for technical writers: Not published as of 2026-12-05; the tech writer guide returned 404. https://developers.google.com/season-of-docs/docs/tech-writer-guide (checked 2026-12-05)
+- Communication norms: Not published as of 2026-12-05. https://developers.google.com/season-of-docs/docs/about (checked 2026-12-05)
+- Stipend/time commitment for technical writers: Not published as of 2026-12-05 (the About page only gives the organization grant range of $5,000-$15,000). https://developers.google.com/season-of-docs/docs/about (checked 2026-12-05)
+- AI/LLM policy: Not published as of 2026-12-05. https://developers.google.com/season-of-docs/docs/about (checked 2026-12-05)

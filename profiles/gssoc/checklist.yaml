@@ -1,0 +1,28 @@
+- id: gssoc-issue-assigned
+  text: "The contributor commented on the issue and was assigned to it before opening the PR."
+  weight: 5
+  gate: true
+- id: gssoc-registered-repo
+  text: "The repository is listed on the GSSoC Projects page for the current edition."
+  weight: 5
+  gate: true
+- id: gssoc-ai-disclosed
+  text: "Substantial AI assistance is disclosed in the PR description, and the contributor can explain every line."
+  weight: 5
+  gate: true
+- id: gssoc-own-communication
+  text: "Issue comments, replies to maintainers and review responses are written by the contributor, not AI."
+  weight: 4
+  gate: false
+- id: gssoc-pr-description
+  text: "PR description covers what changed, why, how to test and trade-offs; UI changes include screenshots or recordings."
+  weight: 3
+  gate: false
+- id: gssoc-labels-expected
+  text: "The PR is expected to get gssoc:approved plus one level:* label from maintainers; the contributor does not self-apply or manipulate labels."
+  weight: 3
+  gate: false
+- id: gssoc-nontrivial
+  text: "The change is not a whitespace, comment-typo or cosmetic README edit, and review comments are answered within 48 hours."
+  weight: 3
+  gate: false

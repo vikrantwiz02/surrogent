@@ -1,0 +1,24 @@
+- id: mlh-fellowship-eligibility
+  text: "Applicant meets all published eligibility conditions (18+, 20 hours/week for 12 weeks, business-hours time zone ET/PT/GMT/IST, non-embargoed country, English)."
+  weight: 5
+  gate: true
+- id: mlh-fellowship-code-of-conduct
+  text: "All contributions, messages and interactions comply with the MLH Code of Conduct (no harassment, intimidation, doxxing)."
+  weight: 5
+  gate: true
+- id: mlh-fellowship-code-sample-original
+  text: "Code sample is an existing multi-file project written for another purpose, clearly showing the applicant's own contribution, publicly viewable, and not a Jupyter notebook."
+  weight: 4
+  gate: false
+- id: mlh-fellowship-code-sample-docs
+  text: "Code sample has a descriptive README, clean navigable structure and tests."
+  weight: 3
+  gate: false
+- id: mlh-fellowship-pr-workflow
+  text: "PR is developed with mentor feedback and reviewed before being sent upstream."
+  weight: 3
+  gate: false
+- id: mlh-fellowship-application-timing
+  text: "Application is submitted a few weeks before the target batch start date, since rolling admissions close early."
+  weight: 3
+  gate: false

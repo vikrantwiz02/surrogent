@@ -1,0 +1,24 @@
+- id: outreachy-no-ai-essays
+  text: "Initial application essays were written by the applicant without generative AI creating or editing them."
+  weight: 5
+  gate: true
+- id: outreachy-ai-mentor-approved
+  text: "Any AI use in a contribution was first discussed with and allowed by the mentor, and the project's own AI policy was checked."
+  weight: 5
+  gate: true
+- id: outreachy-ai-disclosed
+  text: "If AI was used, the PR description records tool name, version and prompts, and the applicant can explain and has tested the change."
+  weight: 4
+  gate: false
+- id: outreachy-contribution-recorded
+  text: "At least one contribution to the chosen project is recorded on the Outreachy website before the final application."
+  weight: 5
+  gate: true
+- id: outreachy-final-timeline-milestones
+  text: "The final application project timeline has milestones at least every two weeks and is submitted at least a day before the deadline."
+  weight: 3
+  gate: false
+- id: outreachy-public-communication
+  text: "The applicant introduced themselves and asked questions in the community's public channels following its documented process."
+  weight: 3
+  gate: false
