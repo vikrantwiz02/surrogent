@@ -18,7 +18,8 @@ const taskSchema = z.object({
   test_command: z.string().trim().min(1),
   setup_command: z.string().optional(),
   kind: z.enum(['bugfix', 'feature', 'tests', 'docs', 'review']),
-  profiles: z.array(z.string()).optional(),
+  // Passed to the skill in the prompt ("Use profiles: a, b"), so plain profile names only.
+  profiles: z.array(z.string().regex(/^[a-z0-9][a-z0-9._-]*$/, 'must be a profile name (a-z, 0-9, ., _, -)')).optional(),
 });
 
 export type BacktestTask = z.infer<typeof taskSchema>;

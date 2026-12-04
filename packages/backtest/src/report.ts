@@ -13,6 +13,11 @@ export interface RunResult {
   contaminated: boolean;
   broken?: boolean; // the snapshot or its commits could not be read or judged; cost is kept
   brokenReason?: string;
+  // claude did not complete (non-zero exit, no final result event, or an error result); cost is kept
+  failed?: boolean;
+  failReason?: string;
+  exitCode?: number;
+  stderrTail?: string;
   roundNumbers?: number[]; // the <n> of "surrogent round <n>" for each sha
 }
 
@@ -38,6 +43,8 @@ export interface Report {
   totalCost: number; // every run, including contaminated and broken ones
   contaminated: string[];
   broken: Array<{ id: string; reason: string }>;
+  failed: Array<{ id: string; reason: string; exitCode?: number; stderrTail?: string }>;
+  invalid: Array<{ id: string; reason: string }>; // tasks skipped before running
 }
 
 function readJson(path: string): unknown {
@@ -94,8 +101,8 @@ export function layerFlags(runDir: string, roundNumbers: number[], warn: (s: str
   return { flagged, ran, malformed };
 }
 
-export function buildReport(all: JudgedRun[]): Report {
-  const used = all.filter((r) => !r.contaminated && !r.broken);
+export function buildReport(all: JudgedRun[], invalid: Array<{ id: string; reason: string }> = []): Report {
+  const used = all.filter((r) => !r.contaminated && !r.broken && !r.failed);
   const stats = LAYERS.map((name) => ({ name, defectiveSeen: 0, caught: 0 }));
   const malformedFiles = Object.fromEntries(LAYERS.map((l) => [l, 0])) as Record<LayerName, number>;
   let solved = 0; let claimed = 0; let escaped = 0; let rounds = 0; let cost = 0;
@@ -129,7 +136,10 @@ export function buildReport(all: JudgedRun[]): Report {
     avgCost: n ? cost / n : 0,
     totalCost: all.reduce((a, r) => a + r.costUsd, 0),
     contaminated: all.filter((r) => r.contaminated).map((r) => r.id),
-    broken: all.filter((r) => r.broken && !r.contaminated).map((r) => ({ id: r.id, reason: r.brokenReason ?? 'unknown' })),
+    broken: all.filter((r) => r.broken && !r.contaminated && !r.failed).map((r) => ({ id: r.id, reason: r.brokenReason ?? 'unknown' })),
+    failed: all.filter((r) => r.failed && !r.contaminated)
+      .map((r) => ({ id: r.id, reason: r.failReason ?? 'unknown', exitCode: r.exitCode, stderrTail: r.stderrTail })),
+    invalid,
   };
 }
 
@@ -143,7 +153,7 @@ export function renderMarkdown(r: Report): string {
   });
   return [
     '# Backtest report', '',
-    `Runs counted: ${r.runs} (contaminated and broken runs are excluded from every figure below)`, '',
+    `Runs counted: ${r.runs} (contaminated, broken and failed runs are excluded from every figure below)`, '',
     `- Solve rate: ${pct(r.solveRate)}`,
     `- Claimed-done rate: ${pct(r.claimedDoneRate)}`,
     `- Observed escape: ${r.observedEscape.escaped} of ${r.observedEscape.claimedDone} claimed-done runs failed the hidden tests`
@@ -161,6 +171,10 @@ export function renderMarkdown(r: Report): string {
     r.contaminated.length ? r.contaminated.map((id) => `- ${id}`).join('\n') : 'None.', '',
     '## Broken runs (excluded, cost kept in the total)', '',
     r.broken.length ? r.broken.map((b) => `- ${b.id}: ${b.reason}`).join('\n') : 'None.', '',
+    '## Failed runs (claude did not complete; excluded, cost kept in the total)', '',
+    r.failed.length ? r.failed.map((f) => `- ${f.id}: ${f.reason}${f.stderrTail?.trim() ? `; stderr ends: ${f.stderrTail.trim().split('\n').slice(-3).join(' / ')}` : ''}`).join('\n') : 'None.', '',
+    '## Invalid tasks (skipped before running, no cost)', '',
+    r.invalid.length ? r.invalid.map((t) => `- ${t.id}: ${t.reason}`).join('\n') : 'None.', '',
     '## Method', '',
     '- Each `run` uses one throwaway HOME prepared by the public install.sh, so the owner\'s plugins, hooks, MCP servers, settings and memory are not loaded. Auth is ANTHROPIC_API_KEY from the environment.',
     '- Outward paths are closed by environment and rules: no MCP servers, no gh (deny rule, a failing shim on PATH and placeholder tokens), no git credential helper or network git protocols, no inherited credentials.',

@@ -5,7 +5,9 @@ import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { BacktestTask } from '../src/dataset.js';
 import { guardCache } from '../src/cachemode.js';
-import { buildEnv, buildSettings, runBacktest, runTask, type ClaudeRunner } from '../src/run.js';
+import { buildReport, renderMarkdown } from '../src/report.js';
+import { buildEnv, buildPrompt, buildSettings, claudeFailure, judgeRun, loadInvalidTasks, loadJudgedRuns, repoSlug, runBacktest, runTask,
+  type ClaudeRunner } from '../src/run.js';
 import { checksOk, scoreTen, writeRun } from './helpers.js';
 
 const git = (cwd: string, ...a: string[]) => execFileSync('git', ['-C', cwd, '-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', ...a], { encoding: 'utf8' }).trim();
@@ -47,7 +49,7 @@ describe('runTask', () => {
     const seen: { call?: Parameters<ClaudeRunner>[0] } = {};
     const r = await runTask(task, { cacheDir, outDir, model: 'sonnet', runner: stub('', seen) });
     const c = seen.call!;
-    expect(c.args.slice(0, 2)).toEqual(['-p', expect.stringContaining('Use the surrogent skill to resolve this issue in this repository. Issue: value is wrong')]);
+    expect(c.args.slice(0, 2)).toEqual(['-p', 'Use the surrogent skill to resolve this issue in this repository.\nIssue: value is wrong']);
     expect(c.args).toEqual(expect.arrayContaining(['--output-format', 'stream-json', '--verbose', '--permission-mode', 'acceptEdits', '--model', 'sonnet']));
     expect(c.args[c.args.indexOf('--settings') + 1]).toBe(join(outDir, 'r1', 'settings.json'));
     expect(JSON.parse(readFileSync(join(outDir, 'r1', 'settings.json'), 'utf8')).permissions.deny.join()).toContain(cacheDir.replace(/^\//, ''));
@@ -58,6 +60,7 @@ describe('runTask', () => {
     for (const k of ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN']) expect(c.env[k]).toBe('disabled-by-surrogent-backtest');
     expect(c.env.SSH_AUTH_SOCK).toBeUndefined();
     expect(r).toMatchObject({ id: 'r1', costUsd: 1.25, finished: true, contaminated: false });
+    expect(r.failed).toBeUndefined();
     expect(r.rounds).toHaveLength(2);
     expect(r.rounds.map((s) => git(join(outDir, 'r1', 'snapshot'), 'log', '-1', '--format=%s', s))).toEqual(['surrogent round 1', 'surrogent round 2']);
     expect(existsSync(join(outDir, 'r1', 'transcript.jsonl'))).toBe(true);
@@ -245,12 +248,109 @@ describe('cost guard', () => {
 
   it('applies --limit before the guard, and prints running cost', async () => {
     const lines: string[] = []; let cleaned = 0;
+    const validate = async () => ({ valid: true });
     const fake = async (t: BacktestTask) => ({ id: t.id, costUsd: 2, rounds: [], finished: false, contaminated: false });
     const judge = async (_t: BacktestTask, r: { id: string; costUsd: number; rounds: string[]; finished: boolean; contaminated: boolean }) => ({ ...r, roundPass: [], layerFlags: {} as never });
-    const out = await runBacktest(many, { cacheDir: 'c', outDir: mkdtempSync(join(tmp, 'g-')), limit: 3, log: (s) => lines.push(s) }, { runTask: fake as never, judge: judge as never, prepareHome: (async () => ({ home: '/tmp/h', cleanup: () => { cleaned++; } })) as never });
+    const out = await runBacktest(many, { cacheDir: 'c', outDir: mkdtempSync(join(tmp, 'g-')), limit: 3, log: (s) => lines.push(s) }, { runTask: fake as never, judge: judge as never, prepareHome: (async () => ({ home: '/tmp/h', cleanup: () => { cleaned++; } })) as never, validate });
     expect(out).toHaveLength(3);
     expect(cleaned).toBe(1);
     expect(lines.some((l) => /cost so far \$6\.00/.test(l))).toBe(true);
     expect(lines.some((l) => /average cost.*\$2\.00/i.test(l))).toBe(true);
+  });
+});
+
+const fakeHome = async () => ({ home: '/tmp/fake-hermetic-home', cleanup: () => {} });
+
+describe('failed claude runs', () => {
+  it('a non-zero exit marks the run failed, with exit code, stderr tail and cost; judging skips it', async () => {
+    const outDir = join(tmp, 'outf1');
+    const dead: ClaudeRunner = async (call) => ({ ...(await stub()(call)), exitCode: 3, stderr: 'starting\nError: Invalid API key\n' });
+    const r = await runTask(task, { cacheDir: join(tmp, 'cache'), outDir, runner: dead });
+    expect(r).toMatchObject({ failed: true, exitCode: 3, costUsd: 1.25, failReason: 'claude exited with code 3' });
+    expect(r.stderrTail).toContain('Invalid API key');
+    expect(JSON.parse(readFileSync(join(outDir, 'r1', 'result.json'), 'utf8')).failed).toBe(true);
+    const j = await judgeRun(task, r, { cacheDir: join(tmp, 'cache'), outDir });
+    expect(j.roundPass).toEqual([]);
+    const rep = buildReport([j]);
+    expect(rep.runs).toBe(0);
+    expect(rep.totalCost).toBe(1.25);
+    expect(rep.failed).toEqual([{ id: 'r1', reason: 'claude exited with code 3', exitCode: 3, stderrTail: 'starting\nError: Invalid API key\n' }]);
+    expect(renderMarkdown(rep)).toContain('- r1: claude exited with code 3; stderr ends: starting / Error: Invalid API key');
+  });
+
+  it('exit 0 without a final result event is failed too, cost 0 when unknown', async () => {
+    const silent: ClaudeRunner = async () => ({ stdout: JSON.stringify({ type: 'system' }) + '\n', exitCode: 0, stderr: '' });
+    const r = await runTask(task, { cacheDir: join(tmp, 'cache'), outDir: join(tmp, 'outf2'), runner: silent });
+    expect(r).toMatchObject({ failed: true, exitCode: 0, costUsd: 0, failReason: 'claude wrote no final result event' });
+  });
+
+  it('claudeFailure: exit code, missing result, error result', () => {
+    const ok = JSON.stringify({ type: 'result', is_error: false, total_cost_usd: 1 });
+    expect(claudeFailure(ok, 0)).toBeUndefined();
+    expect(claudeFailure(ok, 1)).toBe('claude exited with code 1');
+    expect(claudeFailure('', 0)).toBe('claude wrote no final result event');
+    expect(claudeFailure(JSON.stringify({ type: 'result', is_error: true, subtype: 'error_during_execution' }), 0))
+      .toBe('claude ended with an error result (error_during_execution)');
+  });
+});
+
+describe('task validation before running', () => {
+  it('never starts claude for an invalid task, records it, and still runs the valid one', async () => {
+    const calls: string[] = [];
+    const runner: ClaudeRunner = async (call) => { calls.push(call.cwd); return stub()(call); };
+    const bad = { ...task, id: 'bad1' }; const good = { ...task, id: 'good1' };
+    const validate = async (t: BacktestTask) => (t.id === 'bad1' ? { valid: false, reason: 'hidden tests already pass on base' } : { valid: true });
+    const judge = async (_t: BacktestTask, r: Awaited<ReturnType<typeof runTask>>) => ({ ...r, roundPass: [], layerFlags: {} as never });
+    const outDir = mkdtempSync(join(tmp, 'val-')); const lines: string[] = [];
+    // A stale judged.json from an earlier run of the invalid task must not be counted.
+    mkdirSync(join(outDir, 'bad1')); writeFileSync(join(outDir, 'bad1', 'judged.json'), '{}');
+    const out = await runBacktest([bad, good], { cacheDir: join(tmp, 'cache'), outDir, runner, log: (l) => lines.push(l) },
+      { runTask, judge, prepareHome: fakeHome as never, validate });
+    expect(calls).toEqual([join(outDir, 'good1', 'snapshot')]);
+    expect(out.map((r) => r.id)).toEqual(['good1']);
+    expect(existsSync(join(outDir, 'bad1', 'snapshot'))).toBe(false);
+    expect(loadJudgedRuns(outDir)).toEqual([]);
+    expect(loadInvalidTasks(outDir)).toEqual([{ id: 'bad1', reason: 'hidden tests already pass on base' }]);
+    expect(lines.some((l) => /bad1: skipped, invalid task: hidden tests already pass on base/.test(l))).toBe(true);
+    const md = renderMarkdown(buildReport([], loadInvalidTasks(outDir)));
+    expect(md).toContain('## Invalid tasks');
+    expect(md).toContain('- bad1: hidden tests already pass on base');
+  });
+
+  it('uses the real validateTask by default: tests that already pass on base skip the task', async () => {
+    let calls = 0;
+    const never: ClaudeRunner = async () => { calls++; throw new Error('claude must not start for an invalid task'); };
+    const outDir = mkdtempSync(join(tmp, 'valr-'));
+    const out = await runBacktest([task], { cacheDir: join(tmp, 'cache'), outDir, runner: never, log: () => {} },
+      { runTask, judge: judgeRun, prepareHome: fakeHome as never });
+    expect(calls).toBe(0);
+    expect(out).toEqual([]);
+    expect(loadInvalidTasks(outDir)[0]).toMatchObject({ id: 'r1', reason: 'hidden tests already pass on base' });
+  }, 60_000);
+});
+
+describe('task profiles and repo identity', () => {
+  it('builds the prompt with the task profiles', () => {
+    expect(buildPrompt({ ...task, profiles: ['gsoc', 'acme'] }))
+      .toBe('Use the surrogent skill to resolve this issue in this repository.\nUse profiles: gsoc, acme\nIssue: value is wrong');
+    expect(buildPrompt(task)).toBe('Use the surrogent skill to resolve this issue in this repository.\nIssue: value is wrong');
+    expect(buildPrompt({ ...task, profiles: [] })).not.toContain('Use profiles');
+  });
+
+  it('sets SURROGENT_REPO from the task repo, never from the parent environment', () => {
+    const cases: Array<[string, string | undefined]> = [['https://github.com/o/n.git', 'o/n'], ['https://github.com/o/n', 'o/n'],
+      ['git@github.com:o/n.git', 'o/n'], ['ssh://git@example.com/o/n.git', 'o/n'], ['o/n', 'o/n'], ['/tmp/x/fixture', undefined], ['../n', undefined]];
+    for (const [repo, slug] of cases) expect(repoSlug(repo)).toBe(slug);
+    const parent = { PATH: '/b', SURROGENT_REPO: 'parent/value' };
+    expect(buildEnv(parent, { runDir: '/r', ghConfigDir: '/g', repo: 'o/n' }).SURROGENT_REPO).toBe('o/n');
+    expect(buildEnv(parent, { runDir: '/r', ghConfigDir: '/g' }).SURROGENT_REPO).toBeUndefined();
+  });
+
+  it('runTask passes the profiles to claude and leaves the snapshot without a remote', async () => {
+    const outDir = join(tmp, 'outpr'); const seen: { call?: Parameters<ClaudeRunner>[0] } = {};
+    await runTask({ ...task, profiles: ['gsoc'] }, { cacheDir: join(tmp, 'cache'), outDir, runner: stub('', seen) });
+    expect(seen.call!.args[1]).toContain('\nUse profiles: gsoc\n');
+    expect(seen.call!.env.SURROGENT_REPO).toBeUndefined(); // a local path has no owner/name
+    expect(git(join(outDir, 'r1', 'snapshot'), 'remote')).toBe('');
   });
 });

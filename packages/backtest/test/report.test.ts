@@ -67,6 +67,20 @@ describe('buildReport', () => {
     expect(renderMarkdown(r)).toContain('does not sandbox the network');
   });
 
+  it('failed runs (claude did not complete) are excluded from rates, listed, and their cost is in the total', () => {
+    const r = buildReport([run({ id: 'nokey', failed: true, failReason: 'claude exited with code 1', exitCode: 1, stderrTail: 'auth', roundPass: [], rounds: [], costUsd: 0.5 }),
+      run({ id: 'fine', roundPass: [false], costUsd: 1 })], [{ id: 'stale', reason: 'hidden tests fail on fix' }]);
+    expect(r.runs).toBe(1);
+    expect(r.solveRate).toBe(0);
+    expect(r.totalCost).toBe(1.5);
+    expect(r.failed).toEqual([{ id: 'nokey', reason: 'claude exited with code 1', exitCode: 1, stderrTail: 'auth' }]);
+    expect(r.broken).toEqual([]);
+    expect(r.invalid).toEqual([{ id: 'stale', reason: 'hidden tests fail on fix' }]);
+    const md = renderMarkdown(r);
+    expect(md).toContain('- nokey: claude exited with code 1; stderr ends: auth');
+    expect(md).toContain('- stale: hidden tests fail on fix');
+  });
+
   it('renders readable markdown', () => {
     const r = buildReport([run({ id: 'dirty', contaminated: true }), run({ finished: true })]);
     const md = renderMarkdown(r);
