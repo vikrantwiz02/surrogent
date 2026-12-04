@@ -1,14 +1,17 @@
 import type { Config, Decision, RoundScore } from './types.js';
 
-/** The reason the checks-pass gate fails with when checks.sh has no real check (it exits 2, "no test command"). */
-export const NO_TEST_COMMAND = /^no test command\b/;
+/**
+ * checks-pass failure reasons that more rounds cannot fix, only the owner: checks.sh has no
+ * real check ("no test command"), or the checks changed the git hooks a commit would run.
+ */
+export const NEEDS_OWNER = /^(no test command|checks changed git hooks)\b/;
 
 export function decideNext(history: RoundScore[], limits: Config['limits']): Decision {
   if (history.length === 0) throw new Error('decideNext: history is empty');
   const last = history[history.length - 1];
   if (last.score === 10 && last.gatesPassed) return { action: 'finish', reason: 'ten' };
-  // No runnable checks: more rounds cannot fix that, only the owner can (add a test command).
-  if ((last.failed ?? []).some(f => f.id === 'checks-pass' && NO_TEST_COMMAND.test(f.reason ?? ''))) {
+  // No runnable checks, or checks that changed the git hooks: only the owner can fix that.
+  if ((last.failed ?? []).some(f => f.id === 'checks-pass' && NEEDS_OWNER.test(f.reason ?? ''))) {
     return { action: 'stop', reason: 'needs-owner' };
   }
   const { maxRounds, plateauRounds } = limits;

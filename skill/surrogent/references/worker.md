@@ -23,6 +23,7 @@ Your prompt gives these as absolute paths and values.
   - If `project-profile.md` names a prefix for these scripts (`SURROGENT_CHECKS_REAL_HOME=1` or `SURROGENT_CHECKS_ENV=…`), put it before every call.
   - It prints one JSON line, `{"ok", "exitCode", "logTail", "changedTracked"}`; judge by that. Exit 1 means the command failed; read `logTail`.
 - Before you finish, run all checks as above and fix every failure your change causes. If `changedTracked` is not empty (an updated lockfile, formatting, generated files), commit those changes too, so the checks leave the tree clean. If `checks.sh` only prints `no test command` and exits 2, there is nothing to run: say so in your reply and do not try to make it pass.
+- If any `run-checks.sh` output contains `checks changed git hooks`, stop at once: run no `git commit` or any other git command, change nothing more, and reply with that line first. A changed hook would run outside the sandbox.
 - Commit your work, staging files by name. Never use `git add -A`, `git add .` or `--no-verify`.
   - Normal mode: write commit messages in the project's style from `project-profile.md`.
   - Backtest mode: make exactly one commit this round, with the message `surrogent round <n>`. If you are asked again in the same round to commit leftover changes, amend that round's commit (`git commit --amend --no-edit`) or remove the changes; never make a second commit in a round. Never amend, rebase or squash an earlier round's commit.

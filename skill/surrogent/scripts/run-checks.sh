@@ -75,6 +75,12 @@
 #          machine socket under TMPDIR) are not covered;
 #        * connecting to SSH agents: the parent's $SSH_AUTH_SOCK (and its resolved
 #          target) and the per-user launchd socket folders /private/tmp/com.apple.launchd.*;
+#        * writing the repository's git hooks/, info/ and config files (in the git
+#          common dir, so also for a worktree), or renaming that dir or any folder
+#          above it. The hooks git would run (common hooks/ and any core.hooksPath
+#          folder, which may be in the work tree) are also fingerprinted before and
+#          after the command; a change fails the run with "checks changed git hooks
+#          — needs owner" on every platform, sandbox or not;
 #        * process inspection of anything but the command itself and its direct
 #          children (process-info*: pid info, executable paths, open files);
 #        * mach-lookup of com.apple.SecurityServer, so the keychain cannot be queried.
@@ -298,6 +304,65 @@ if [ -n "$sandbox_home" ]; then
     fi
   done
 fi
+# --- git: hooks, config and info the checks must not change ---
+# A hook (or a core.hooksPath setting) planted by a check would run outside every
+# sandbox the next time the agent commits. The git common dir (the main .git, also for
+# a worktree) is resolved here, outside the sandbox, as an absolute real path; its
+# hooks/ and info/ folders and its config files are made unwritable for the checks
+# (layer 3), and the hooks git would run are fingerprinted before and after (below).
+# Entries are "d:<folder>" or "f:<file>"; only ever passed as parameters.
+is_git=0; git_common=""; git_dir=""
+git_protect=()
+if git -C "$dir" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  is_git=1
+  git_abs() { (cd "$dir" && g=$(git rev-parse "$1" 2>/dev/null) && cd "$g" 2>/dev/null && pwd -P); }
+  git_common=$(git_abs --git-common-dir) || git_common=""
+  git_dir=$(git_abs --git-dir) || git_dir=""
+  if [ -n "$git_common" ]; then
+    git_protect+=("d:$git_common/hooks" "d:$git_common/info" "f:$git_common/config" "f:$git_common/config.lock"
+      "f:$git_common/config.worktree" "f:$git_common/config.worktree.lock")
+  fi
+  if [ -n "$git_dir" ] && [ "$git_dir" != "$git_common" ]; then
+    git_protect+=("f:$git_dir/config.worktree" "f:$git_dir/config.worktree.lock")
+  fi
+fi
+# hooks_fingerprint: the core.hooksPath setting and, for the common dir's hooks/ and the
+# folder core.hooksPath names (which may be inside the work tree, such as .husky), every
+# entry's name, type, executable bit, link target and content hash. Names only of files,
+# never their contents, are printed.
+hooks_fingerprint() {
+  [ "$is_git" -eq 1 ] || return 0
+  local hp top d f list
+  hp=$(git -C "$dir" config --get core.hooksPath 2>/dev/null) || hp=""
+  printf 'core.hooksPath=%s\n' "$hp"
+  set --
+  [ -n "$git_common" ] && set -- "$git_common/hooks"
+  if [ -n "$hp" ]; then
+    case "$hp" in
+      \~/*) hp="$real_home/${hp#\~/}" ;;
+      /*) ;;
+      *) top=$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null) && hp="$top/$hp" ;;
+    esac
+    set -- "$@" "$hp"
+  fi
+  for d in "$@"; do
+    printf 'dir %s\n' "$d"
+    if [ ! -e "$d" ] && [ ! -L "$d" ]; then echo absent; continue; fi
+    list=$(find -H "$d" -print 2>/dev/null | LC_ALL=C sort)
+    while IFS= read -r f; do
+      [ -n "$f" ] || continue
+      if [ -L "$f" ]; then printf 'l %s -> %s\n' "${f#"$d"}" "$(readlink "$f")"
+      elif [ -d "$f" ]; then printf 'd %s\n' "${f#"$d"}"
+      elif [ -x "$f" ]; then printf 'x %s\n' "${f#"$d"}"
+      else printf 'f %s\n' "${f#"$d"}"; fi
+    done <<< "$list"
+    # Content hashes in one call, without filters (no attribute or config driver runs).
+    while IFS= read -r f; do [ -f "$f" ] && printf '%s\n' "$f"; done <<< "$list" \
+      | git -C "$dir" hash-object --no-filters --stdin-paths 2>/dev/null
+  done
+  return 0
+}
+
 # Socket folders, relative to the real home: agent and container-daemon sockets live
 # here. The sandbox denies connecting to anything under them and creating, removing,
 # renaming or hard-linking anything in them (see layer 3 above).
@@ -329,6 +394,11 @@ if [ -n "$sandbox_home" ]; then
     while [ "$a" != / ] && [ "$a" != . ]; do add_ancestor "$a"; a=$(dirname "$a"); done
   done
 fi
+# The git common dir and the worktree's git dir themselves, and every folder above
+# them: "mv .git .g; edit .g/hooks; mv .g .git" must fail at the first step.
+for a in "$git_common" "$git_dir"; do
+  while [ -n "$a" ] && [ "$a" != / ] && [ "$a" != . ]; do add_ancestor "$a"; a=$(dirname "$a"); done
+done
 # The parent's SSH agent socket, for the sandbox to block (the variable itself is
 # never passed to checks). Canonical folder plus the resolved target of a symlink.
 agent_socks=()
@@ -372,6 +442,17 @@ elif [ "$(uname -s)" = Darwin ]; then
       i=0
       for a in "${ancestors[@]}"; do
         params+=(-D "ANC_$i=$a"); profile+=$'\n  (literal (param "ANC_'$i'"))'; i=$((i + 1))
+      done
+      profile+=')'
+    fi
+    # Git hooks, info and config files: never written by a check (reads stay allowed).
+    if [ ${#git_protect[@]} -gt 0 ]; then
+      profile+=$'\n(deny file-write*'
+      i=0
+      for g in "${git_protect[@]}"; do
+        params+=(-D "GIT_$i=${g#?:}")
+        case "$g" in d:*) profile+=$'\n  (subpath (param "GIT_'$i'"))' ;; *) profile+=$'\n  (literal (param "GIT_'$i'"))' ;; esac
+        i=$((i + 1))
       done
       profile+=')'
     fi
@@ -461,6 +542,13 @@ elif command -v bwrap >/dev/null 2>&1; then
       skip=0; for d in ${sshdirs[@]+"${sshdirs[@]}"}; do inside "$s" "$d" && skip=1; done
       [ "$skip" -eq 1 ] || mask f "$s"
     done
+    # Git hooks, info and config files read-only (bind mounts cannot be renamed away).
+    # Untested, like the rest of the bwrap path; a missing hooks folder cannot be
+    # mounted, so its creation is caught only by the hooks fingerprint.
+    for g in ${git_protect[@]+"${git_protect[@]}"}; do
+      p=${g#?:}
+      if [ -e "$p" ] && [ ! -L "$p" ]; then sandbox+=(--ro-bind "$p" "$p"); fi
+    done
   fi
 else
   warn "bwrap not found; checks run without the credential-path sandbox"
@@ -516,11 +604,11 @@ trap 'killgroup; rm -f "$log" "$log.tail" "$log.npmrc"; [ -n "$fakehome" ] && rm
 envargs+=(GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=credential.helper GIT_CONFIG_VALUE_0=
   "NPM_CONFIG_USERCONFIG=$log.npmrc")
 
-is_git=0
-git -C "$dir" rev-parse --is-inside-work-tree >/dev/null 2>&1 && is_git=1
 tracked() { git -C "$dir" status --porcelain --untracked-files=no 2>/dev/null; }
 before=""
 [ "$is_git" -eq 1 ] && before=$(tracked)
+hooks_before=""
+[ "$is_git" -eq 1 ] && hooks_before=$(hooks_fingerprint)
 
 # set -m starts the background job in a process group of its own (its leader's pid),
 # so killgroup can stop everything the command started once it returns.
@@ -540,6 +628,18 @@ if [ "$is_git" -eq 1 ]; then
     changed=$(comm -13 <(printf '%s\n' "$before" | LC_ALL=C sort) <(printf '%s\n' "$after" | LC_ALL=C sort) \
       | sed -E 's/^.. //; s/^.* -> //' | sed '/^$/d')
   fi
+fi
+
+# Changed hooks (in .git where the sandbox could not stop it, or in a core.hooksPath
+# folder inside the work tree) would run unsandboxed on the next commit: fail, and
+# say that the owner must look before anything else runs git here.
+if [ "$is_git" -eq 1 ] && [ "$(hooks_fingerprint)" != "$hooks_before" ]; then
+  hooks_msg="checks changed git hooks — needs owner"
+  echo "run-checks.sh: $hooks_msg" >&2
+  printf '\nrun-checks.sh: the git hooks or core.hooksPath changed while the checks ran. Run no git commit or other git command in %s until the owner has looked.\nrun-checks.sh: %s\n' \
+    "$dir" "$hooks_msg" >> "$log"
+  emit 126 "$changed"
+  exit 1
 fi
 
 emit "$code" "$changed"

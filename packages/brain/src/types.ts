@@ -8,7 +8,7 @@ export interface ItemResult { id: string; pass: boolean; reason: string; evidenc
 export interface RoundScore { score: number /* 0–10, one decimal */; gatesPassed: boolean; failed: ItemResult[]; missing: string[] }
 export type Decision = { action: 'finish'; reason: 'ten' }
   | { action: 'continue'; reason: 'improving' | 'first-round' }
-  | { action: 'stop'; reason: 'plateau' | 'round-limit' | 'needs-owner' /* no test command */ };
+  | { action: 'stop'; reason: 'plateau' | 'round-limit' | 'needs-owner' /* no test command, or checks changed git hooks */ };
 export interface Finding { kind: 'ai-attribution' | 'secret'; match: string; line: number }
 export interface LayerStat { name: string; defectiveSeen: number; caught: number }
 export interface EscapeReport { layers: { name: string; missRate: number; missUpper95: number }[];

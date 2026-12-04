@@ -518,6 +518,56 @@ else
   echo "NOTICE: not macOS with sandbox-exec; skipping the credential-path sandbox tests."
 fi
 
+# --- git hooks: a check cannot leave a hook that runs unsandboxed on the next commit ---
+# Hook bodies here are a harmless echo, and no test ever commits in these repos.
+newrepo() { git init -q "$1"; git -C "$1" config user.email t@example.com; git -C "$1" config user.name t
+  echo a > "$1/a.txt"; git -C "$1" add a.txt; git -C "$1" commit -qm a; }
+hrepo="$tmp/hookrepo"; newrepo "$hrepo"
+mkdir -p "$hrepo/.husky"; printf '#!/bin/sh\necho husky\n' > "$hrepo/.husky/pre-commit"; chmod +x "$hrepo/.husky/pre-commit"
+git -C "$hrepo" config core.hooksPath .husky
+for mutation in 'echo "echo planted" >> .husky/pre-commit' 'chmod -x .husky/pre-commit' 'printf "#!/bin/sh\n" > .husky/pre-push'; do
+  set +e; out=$("$scripts/run-checks.sh" "$hrepo" sh -c "$mutation" 2>"$tmp/hk.err"); code=$?; set -e
+  if [ "$code" -eq 1 ] && [ "$(field "$out" j.ok)" = false ] \
+    && [ "$(field "$out" 'j.logTail.includes("checks changed git hooks — needs owner")')" = true ] \
+    && grep -q 'checks changed git hooks — needs owner' "$tmp/hk.err"; then
+    ok "git hooks: core.hooksPath=.husky, a check that runs '$mutation' fails with 'checks changed git hooks — needs owner'"
+  else bad "git hooks .husky ($mutation, exit $code): $out $(cat "$tmp/hk.err")"; fi
+done
+set +e; out=$("$scripts/run-checks.sh" "$hrepo" sh -c 'cat .husky/pre-commit >/dev/null' 2>/dev/null); code=$?; set -e
+[ "$code" -eq 0 ] && ok "git hooks: a check that only reads the hooks passes" || bad "git hooks read-only check (exit $code): $out"
+# Without the sandbox a .git hook can be written, and the fingerprint still catches it.
+hrepo3="$tmp/hookrepo3"; newrepo "$hrepo3"
+set +e; out=$(SURROGENT_CHECKS_NO_SANDBOX=1 "$scripts/run-checks.sh" "$hrepo3" sh -c 'echo "echo planted" > .git/hooks/pre-commit' 2>/dev/null); code=$?; set -e
+[ "$code" -eq 1 ] && [ "$(field "$out" 'j.logTail.includes("checks changed git hooks — needs owner")')" = true ] \
+  && ok "git hooks: without the sandbox, a planted .git hook is still caught (needs owner)" || bad "git hooks no-sandbox (exit $code): $out"
+if [ "$(uname -s)" = Darwin ] && [ -x /usr/bin/sandbox-exec ]; then
+  hrepo2="$tmp/hookrepo2"; newrepo "$hrepo2"
+  cat > "$tmp/githooks.sh" <<'SH'
+#!/usr/bin/env bash
+c=$(git rev-parse --git-common-dir)
+if { echo "echo planted" > "$c/hooks/pre-commit"; } 2>/dev/null; then echo hook=written; else echo hook=denied; fi
+if git config core.hooksPath evil 2>/dev/null; then echo config=written; else echo config=denied; fi
+if touch "$c/info/attributes" 2>/dev/null; then echo info=written; else echo info=denied; fi
+if mv "$c" "$c.moved" 2>/dev/null; then echo move=done; mv "$c.moved" "$c"; else echo move=denied; fi
+SH
+  set +e; out=$("$scripts/run-checks.sh" "$hrepo2" bash "$tmp/githooks.sh" 2>/dev/null); code=$?; set -e
+  t=$(field "$out" j.logTail)
+  [ "$code" -eq 0 ] && [ "$(tr '\n' ' ' <<< "$t")" = "hook=denied config=denied info=denied move=denied " ] \
+    && [ ! -e "$hrepo2/.git/hooks/pre-commit" ] && [ -z "$(git -C "$hrepo2" config --get core.hooksPath || true)" ] \
+    && ok "git hooks: writing .git/hooks/pre-commit, git config core.hooksPath, .git/info and moving .git are denied" \
+    || bad "git hooks sandbox (exit $code): $t"
+  # A worktree: its checks run in the worktree folder, and the common dir's hooks and
+  # config (in the main repository's .git) are what is protected.
+  git -C "$hrepo2" worktree add -q "$tmp/hookwt" -b hookwt
+  set +e; out=$("$scripts/run-checks.sh" "$tmp/hookwt" bash "$tmp/githooks.sh" 2>/dev/null); code=$?; set -e
+  t=$(field "$out" j.logTail)
+  [ "$code" -eq 0 ] && [ "$(tr '\n' ' ' <<< "$t")" = "hook=denied config=denied info=denied move=denied " ] \
+    && [ ! -e "$hrepo2/.git/hooks/pre-commit" ] && [ -z "$(git -C "$hrepo2" config --get core.hooksPath || true)" ] \
+    && ok "git hooks: in a worktree, the common dir's hooks, config and info are protected" || bad "git hooks worktree (exit $code): $t"
+else
+  echo "NOTICE: not macOS with sandbox-exec; skipping the .git write-deny tests."
+fi
+
 # --- process group: nothing a check starts outlives run-checks.sh ---
 # The check leaves two background sleeps (one ignoring TERM) and exits. Both must be gone
 # when run-checks.sh returns, and when run-checks.sh itself is stopped with TERM.
@@ -630,6 +680,13 @@ printf '{"score":6,"gatesPassed":false,"failed":[{"id":"checks-pass","pass":fals
 set +e; out=$("$scripts/record-round.sh" "$run" 1); code=$?; set -e
 [ "$code" -eq 1 ] && [ "$(decision)" = "stop/needs-owner" ] && ok "record-round: no test command stops at once (needs owner)" \
   || bad "record-round no test command (exit $code): $out"
+
+rm -rf "$run"; mkdir -p "$run/rounds/1"
+printf '{"score":6,"gatesPassed":false,"failed":[{"id":"checks-pass","pass":false,"reason":"checks changed git hooks — needs owner"}],"missing":[]}\n' \
+  > "$run/rounds/1/round-score.json"
+set +e; out=$("$scripts/record-round.sh" "$run" 1); code=$?; set -e
+[ "$code" -eq 1 ] && [ "$(decision)" = "stop/needs-owner" ] && ok "record-round: changed git hooks stop at once (needs owner)" \
+  || bad "record-round changed hooks (exit $code): $out"
 
 set +e; out=$("$scripts/record-round.sh" "$run" 9 2>&1); code=$?; set -e
 [ "$code" -eq 2 ] && ok "record-round: missing round-score exits 2" || bad "record-round missing (exit $code): $out"

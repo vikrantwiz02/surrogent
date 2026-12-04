@@ -39,6 +39,11 @@ describe('decideNext', () => {
     expect(decideNext([r(4, false), { ...noChecks, failed: [{ ...noChecks.failed[0], reason: 'no test command: checks.sh exited 2' }] }], limits))
       .toEqual({ action: 'stop', reason: 'needs-owner' });
   });
+  it('a checks-pass failure "checks changed git hooks" stops for the owner at once', () => {
+    const hooks: RoundScore = { score: 6, gatesPassed: false, missing: [],
+      failed: [{ id: 'checks-pass', pass: false, reason: 'checks changed git hooks — needs owner' }] };
+    expect(decideNext([hooks], limits)).toEqual({ action: 'stop', reason: 'needs-owner' });
+  });
   it('other checks-pass failures and other items saying "no test command" do not stop early', () => {
     const failing: RoundScore = { score: 6, gatesPassed: false, missing: [],
       failed: [{ id: 'checks-pass', pass: false, reason: 'lint fails' }, { id: 'docs', pass: false, reason: 'no test command documented' }] };
