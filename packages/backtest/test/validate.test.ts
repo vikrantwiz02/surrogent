@@ -19,6 +19,9 @@ const git = (cwd: string, ...a: string[]) =>
 beforeAll(() => {
   tmp = realpathSync(mkdtempSync(join(tmpdir(), 'bt-test-')));
   repo = join(tmp, 'fixture'); cacheDir = join(tmp, 'cache');
+  // run-checks.sh's own cache and needs-owner state go into tmp, never the real home.
+  process.env.SURROGENT_CHECK_CACHE = join(tmp, 'check-cache');
+  process.env.SURROGENT_STATE_DIR = join(tmp, 'state');
   mkdirSync(repo);
   git(repo, 'init', '-q');
   writeFileSync(join(repo, 'value.txt'), 'bug\n');

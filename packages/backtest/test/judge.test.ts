@@ -19,6 +19,9 @@ let task: BacktestTask;
 
 beforeAll(async () => {
   tmp = realpathSync(mkdtempSync(join(tmpdir(), 'bt-judge-')));
+  // run-checks.sh's own cache and needs-owner state go into tmp, never the real home.
+  process.env.SURROGENT_CHECK_CACHE = join(tmp, 'check-cache');
+  process.env.SURROGENT_STATE_DIR = join(tmp, 'state');
   repo = join(tmp, 'fixture'); mkdirSync(repo);
   git(repo, 'init', '-q');
   writeFileSync(join(repo, 'value.txt'), 'bug\n');

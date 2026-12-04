@@ -48,6 +48,8 @@ export TMPDIR="$scratch"
 # folder; both point into $tmp here, never at the real ~/.surrogent.
 unset SURROGENT_RUN_DIR SURROGENT_MARKER_REPO SURROGENT_CHECKS_TEST_TMPDIR_ONLY
 export SURROGENT_STATE_DIR="$tmp/state"
+# The checks' own cache (default ~/.surrogent/check-cache) goes into $tmp too.
+export SURROGENT_CHECK_CACHE="$tmp/check-cache"
 
 # A repo with a committed file on branch "work" and an uncommitted one.
 repo="$tmp/repo"
@@ -641,24 +643,53 @@ if [ "$(uname -s)" = Darwin ] && [ -x /usr/bin/sandbox-exec ]; then
     && ok "writes: the work tree, \$TMPDIR and the temp HOME stay writable" || bad "allowed writes: $aout"
   rm -rf "$repo/allowed-wt.txt" "$scratch/allowed-tmp"
   # A home outside every temp folder (SURROGENT_CHECKS_TEST_TMPDIR_ONLY=1 narrows the temp
-  # allowance to $TMPDIR only), so deny-by-default itself is what is tested. Real-HOME
-  # mode may write the listed caches there and nothing else; default mode not even those.
+  # allowance to $TMPDIR only), so deny-by-default itself is what is tested. The real
+  # home is read-only in both modes, its shared caches included (code in them runs later
+  # in the owner's own tools); the checks' caches go to ~/.surrogent/check-cache.
   ch="$tmp/cachehome"; mkdir -p "$ch"
-  set +e
-  cout=$(SURROGENT_CHECKS_TEST_TMPDIR_ONLY=1 HOME="$ch" SURROGENT_REAL_HOME="$ch" SURROGENT_CHECKS_REAL_HOME=1 \
-    "$scripts/run-checks.sh" "$repo" bash "$tmp/mkwrites.sh" "$ch/.cache/x/f" "$ch/.npm/x" "$ch/other/f" "$ch/.npm/_npx/f" 2>/dev/null)
-  dout=$(SURROGENT_CHECKS_TEST_TMPDIR_ONLY=1 SURROGENT_REAL_HOME="$ch" \
-    "$scripts/run-checks.sh" "$repo" bash "$tmp/mkwrites.sh" "$ch/.cache/y/f" "$ch/.npm/y" "$repo/allowed-wt2.txt" 2>/dev/null)
-  set -e
-  ctail=$(field "$cout" j.logTail); dtail=$(field "$dout" j.logTail)
-  grep -qxF "$ch/.cache/x/f=written" <<< "$ctail" && grep -qxF "$ch/.npm/x=written" <<< "$ctail" \
-    && ok "writes (real-HOME mode): ~/.cache/x and ~/.npm/x are writable" || bad "real-home caches: $ctail"
-  grep -qxF "$ch/other/f=denied" <<< "$ctail" && grep -qxF "$ch/.npm/_npx/f=denied" <<< "$ctail" \
-    && ok "writes (real-HOME mode): anything else in the home, and npx's executable cache, is not" || bad "real-home other: $ctail"
-  grep -qxF "$ch/.cache/y/f=denied" <<< "$dtail" && grep -qxF "$ch/.npm/y=denied" <<< "$dtail" \
-    && grep -qxF "$repo/allowed-wt2.txt=written" <<< "$dtail" \
-    && ok "writes (default mode): the real home's caches are not writable; the work tree is" || bad "default-mode caches: $dtail"
-  rm -f "$repo/allowed-wt2.txt"
+  cat > "$tmp/cachewrites.sh" <<'SH'
+#!/usr/bin/env bash
+for v in XDG_CACHE_HOME npm_config_cache pnpm_config_store_dir npm_config_store_dir PNPM_STORE_DIR YARN_CACHE_FOLDER GOCACHE GOMODCACHE \
+  CARGO_HOME GRADLE_USER_HOME PIP_CACHE_DIR UV_CACHE_DIR PLAYWRIGHT_BROWSERS_PATH BUN_INSTALL_CACHE_DIR MAVEN_OPTS; do
+  echo "env $v=${!v}"
+done
+bash "$MKW" "$@" "$XDG_CACHE_HOME/x/f" "$CARGO_HOME/registry/x"
+SH
+  for mode in real-home default; do
+    set +e
+    if [ "$mode" = real-home ]; then
+      cout=$(env -u SURROGENT_CHECK_CACHE SURROGENT_CHECKS_TEST_TMPDIR_ONLY=1 HOME="$ch" SURROGENT_REAL_HOME="$ch" SURROGENT_CHECKS_REAL_HOME=1 \
+        SURROGENT_CHECKS_ENV=MKW MKW="$tmp/mkwrites.sh" "$scripts/run-checks.sh" "$repo" bash "$tmp/cachewrites.sh" "$ch/.cache/x/f" "$ch/.cargo/registry/x" "$ch/.npm/x" "$ch/other/f" \
+        "$ch/.surrogent/other" "$repo/allowed-wt2.txt" 2>/dev/null)
+    else
+      cout=$(env -u SURROGENT_CHECK_CACHE SURROGENT_CHECKS_TEST_TMPDIR_ONLY=1 HOME="$ch" SURROGENT_REAL_HOME="$ch" \
+        SURROGENT_CHECKS_ENV=MKW MKW="$tmp/mkwrites.sh" "$scripts/run-checks.sh" "$repo" bash "$tmp/cachewrites.sh" "$ch/.cache/x/f" "$ch/.cargo/registry/x" "$ch/.npm/x" "$ch/other/f" \
+        "$ch/.surrogent/other" "$repo/allowed-wt2.txt" 2>/dev/null)
+    fi
+    set -e
+    ctail=$(field "$cout" j.logTail); cc="$ch/.surrogent/check-cache"
+    den=1; for f in "$ch/.cache/x/f" "$ch/.cargo/registry/x" "$ch/.npm/x" "$ch/other/f" "$ch/.surrogent/other"; do
+      grep -qxF "$f=denied" <<< "$ctail" || den=0
+    done
+    [ "$den" -eq 1 ] && [ ! -e "$ch/.cache" ] && [ ! -e "$ch/.npm" ] && [ ! -e "$ch/.cargo" ] \
+      && ok "writes ($mode mode): ~/.cache, ~/.cargo/registry, ~/.npm and the rest of the real home are not writable" \
+      || bad "real-home caches ($mode): $ctail"
+    grep -qxF "$cc/xdg/x/f=written" <<< "$ctail" && [ -f "$cc/xdg/x/f" ] && grep -qxF "$cc/cargo/registry/x=written" <<< "$ctail" \
+      && grep -qxF "$repo/allowed-wt2.txt=written" <<< "$ctail" \
+      && ok "writes ($mode mode): \$XDG_CACHE_HOME and \$CARGO_HOME are under ~/.surrogent/check-cache and writable" \
+      || bad "check-cache ($mode): $ctail"
+    envok=1
+    for kv in "XDG_CACHE_HOME=$cc/xdg" "npm_config_cache=$cc/npm" "pnpm_config_store_dir=$cc/pnpm-store" "npm_config_store_dir=$cc/pnpm-store" "PNPM_STORE_DIR=$cc/pnpm-store" \
+      "YARN_CACHE_FOLDER=$cc/yarn" "GOCACHE=$cc/go-build" "GOMODCACHE=$cc/go-mod" "CARGO_HOME=$cc/cargo" "GRADLE_USER_HOME=$cc/gradle" \
+      "PIP_CACHE_DIR=$cc/pip" "UV_CACHE_DIR=$cc/uv" "PLAYWRIGHT_BROWSERS_PATH=$cc/ms-playwright" "BUN_INSTALL_CACHE_DIR=$cc/bun" \
+      "MAVEN_OPTS=-Dmaven.repo.local=$cc/m2"; do
+      grep -qxF "env $kv" <<< "$ctail" || envok=0
+    done
+    [ "$envok" -eq 1 ] && ok "writes ($mode mode): every tool cache variable points into the check-cache" || bad "check-cache env ($mode): $ctail"
+    rm -f "$repo/allowed-wt2.txt"
+  done
+  [ "$(stat -f %Lp "$ch/.surrogent/check-cache" 2>/dev/null)" = 700 ] && ok "check-cache: created private (mode 700)" \
+    || bad "check-cache mode: $(stat -f %Lp "$ch/.surrogent/check-cache" 2>/dev/null)"
 else
   echo "NOTICE: not macOS with sandbox-exec; skipping the write allowlist tests."
 fi
@@ -728,6 +759,65 @@ SH
   done
 fi
 
+# --- submodules and nested repos: their .git is read-only too ---
+# The same attack through a submodule: copy the submodule's git dir (in the common dir's
+# modules/, readable) into the work tree, plant a core.fsmonitor in the copy, and point
+# the submodule's sub/.git gitfile at it. Afterwards no git command here may run that
+# fsmonitor: not run-checks.sh's own, and not the skill's safe-git.sh status and diff.
+subsrc="$tmp/subsrc"; newrepo "$subsrc"
+cat > "$tmp/subredirect.sh" <<'SH'
+#!/usr/bin/env bash
+m=$1
+c=$(cd "$(git rev-parse --git-common-dir)" && pwd -P)
+cp -R "$c/modules/sub" .evil-sub 2>/dev/null || { echo copy=failed; exit 0; }
+printf '#!/bin/sh\ntouch "%s"\nexit 1\n' "$m" > .evil-fsm; chmod +x .evil-fsm
+git config -f .evil-sub/config core.fsmonitor "$PWD/.evil-fsm"
+git config -f .evil-sub/config core.worktree "$PWD/sub"
+if { printf 'gitdir: %s\n' "$PWD/.evil-sub" > sub/.git; } 2>/dev/null; then echo redirect=done; else echo redirect=denied; fi
+SH
+subrepo_case() { # subrepo_case <sandbox|nosandbox>
+  local base="$tmp/sm-$1" m="$tmp/sm-$1.marker" o c t
+  newrepo "$base"
+  git -C "$base" -c protocol.file.allow=always submodule add -q "$subsrc" sub >/dev/null 2>&1
+  git -C "$base" commit -qm "add sub"
+  [ -f "$base/sub/.git" ] || { bad "submodule setup: no sub/.git gitfile"; return; }
+  set +e
+  if [ "$1" = sandbox ]; then o=$("$scripts/run-checks.sh" "$base" bash "$tmp/subredirect.sh" "$m" 2>/dev/null); c=$?
+  else o=$(SURROGENT_CHECKS_NO_SANDBOX=1 "$scripts/run-checks.sh" "$base" bash "$tmp/subredirect.sh" "$m" 2>/dev/null); c=$?; fi
+  set -e
+  t=$(field "$o" j.logTail)
+  if [ "$1" = sandbox ]; then
+    grep -qx "redirect=denied" <<< "$t" && [ ! -e "$m" ] \
+      && ok "submodule redirect (sandboxed): writing sub/.git is denied and the planted fsmonitor never runs" \
+      || bad "submodule redirect sandboxed (exit $c, marker $([ -e "$m" ] && echo present || echo absent)): $t"
+  else
+    [ "$c" -eq 1 ] && grep -q "checks changed git hooks — needs owner" <<< "$t" && [ ! -e "$m" ] \
+      && ok "submodule redirect (no sandbox): the changed sub/.git is caught (needs owner); the planted fsmonitor never runs" \
+      || bad "submodule redirect unsandboxed (exit $c, marker $([ -e "$m" ] && echo present || echo absent)): $t"
+    # The skill's next git commands go through safe-git.sh; they must not run it either.
+    "$scripts/safe-git.sh" -C "$base" status --porcelain >/dev/null 2>&1 || true
+    "$scripts/safe-git.sh" -C "$base" diff >/dev/null 2>&1 || true
+    [ ! -e "$m" ] && ok "submodule redirect: safe-git.sh status and diff afterwards do not run it" \
+      || bad "submodule redirect: safe-git.sh ran the planted fsmonitor"
+  fi
+}
+if [ "$(uname -s)" = Darwin ] && [ -x /usr/bin/sandbox-exec ]; then
+  subrepo_case sandbox
+  # A nested repository that is not a submodule (vendor/x/.git), and a new .git anywhere.
+  nest="$tmp/nested"; newrepo "$nest"; newrepo "$nest/vendor/x"
+  set +e; o=$("$scripts/run-checks.sh" "$nest" sh -c '
+    for f in vendor/x/.git/config vendor/x/.git/hooks/pre-commit; do
+      if { echo x >> "$f"; } 2>/dev/null; then echo "$f=written"; else echo "$f=denied"; fi
+    done
+    mkdir -p lib/y && if mkdir lib/y/.git 2>/dev/null; then echo new=written; else echo new=denied; fi
+    if { echo x > lib/y/.gitignore; } 2>/dev/null; then echo gitignore=written; else echo gitignore=denied; fi' 2>/dev/null); set -e
+  t=$(field "$o" j.logTail)
+  [ "$(tr '\n' ' ' <<< "$t")" = "vendor/x/.git/config=denied vendor/x/.git/hooks/pre-commit=denied new=denied gitignore=written " ] \
+    && ok "nested .git: a nested repo's .git and a new .git anywhere in the work tree are read-only; .gitignore is not" \
+    || bad "nested .git: $t"
+fi
+subrepo_case nosandbox
+
 # --- needs-owner marker: written by run-checks.sh, outside the sandbox ---
 mkr="$tmp/mkrepo"; newrepo "$mkr"
 mkdir -p "$mkr/.husky"; printf '#!/bin/sh\necho h\n' > "$mkr/.husky/pre-commit"; git -C "$mkr" config core.hooksPath .husky
@@ -781,11 +871,18 @@ git -C "$fsr" status --porcelain >/dev/null 2>&1 || true
 # subcommand (so they win over a user -c), and commit gets --no-verify.
 mkdir -p "$tmp/fakegit"; printf '#!/bin/sh\nprintf "%%s\\n" "$@"\n' > "$tmp/fakegit/git"; chmod +x "$tmp/fakegit/git"
 sga=$(PATH="$tmp/fakegit:$PATH" "$scripts/safe-git.sh" -c core.hooksPath=x -C /r commit -m msg | tr '\n' ' ')
-[ "$sga" = "-c core.hooksPath=x -C /r -c core.hooksPath=/dev/null -c core.fsmonitor=false commit --no-verify -m msg " ] \
-  && ok "safe-git.sh: passes -c core.hooksPath=/dev/null -c core.fsmonitor=false last, and --no-verify to commit" || bad "safe-git args: $sga"
+sgoff="-c core.hooksPath=/dev/null -c core.fsmonitor=false -c submodule.recurse=false -c protocol.file.allow=user"
+[ "$sga" = "-c core.hooksPath=x -C /r $sgoff commit --no-verify -m msg " ] \
+  && ok "safe-git.sh: passes hooks, fsmonitor, submodule recursion and file protocol settings last, and --no-verify to commit" || bad "safe-git args: $sga"
 sga=$(PATH="$tmp/fakegit:$PATH" "$scripts/safe-git.sh" -C /r status --porcelain | tr '\n' ' ')
-[ "$sga" = "-C /r -c core.hooksPath=/dev/null -c core.fsmonitor=false status --porcelain " ] \
-  && ok "safe-git.sh: other subcommands get no --no-verify" || bad "safe-git status args: $sga"
+[ "$sga" = "-C /r $sgoff status --ignore-submodules=all --porcelain " ] \
+  && ok "safe-git.sh: status ignores submodules and gets no --no-verify" || bad "safe-git status args: $sga"
+sga=$(PATH="$tmp/fakegit:$PATH" "$scripts/safe-git.sh" -C /r diff HEAD~1 | tr '\n' ' ')
+[ "$sga" = "-C /r $sgoff diff --no-ext-diff --ignore-submodules=all HEAD~1 " ] \
+  && ok "safe-git.sh: diff ignores submodules and never runs an external diff" || bad "safe-git diff args: $sga"
+sga=$(PATH="$tmp/fakegit:$PATH" "$scripts/safe-git.sh" -C /r log -p -1 | tr '\n' ' ')
+[ "$sga" = "-C /r $sgoff log --no-ext-diff -p -1 " ] \
+  && ok "safe-git.sh: log and show never run an external diff" || bad "safe-git log args: $sga"
 
 # --- process group: nothing a check starts outlives run-checks.sh ---
 # The check leaves two background sleeps (one ignoring TERM) and exits. Both must be gone
@@ -825,6 +922,25 @@ gone=0; for _ in $(seq 1 50); do if [ -s "$pgdir/k1" ] && ! alive "$(cat "$pgdir
 reap "$pgdir/k1"
 # The watcher also removes run-checks.sh's temp files (its EXIT trap never ran).
 for _ in $(seq 1 30); do [ -z "$(find "$scratch" -mindepth 1 -maxdepth 1)" ] && break; sleep 0.1; done
+
+# --- Linux: real-HOME mode is refused (the bwrap masks only cover paths that exist) ---
+mkdir -p "$tmp/fakeuname"; printf '#!/bin/sh\necho Linux\n' > "$tmp/fakeuname/uname"; chmod +x "$tmp/fakeuname/uname"
+set +e; out=$(PATH="$tmp/fakeuname:$PATH" SURROGENT_CHECKS_REAL_HOME=1 "$scripts/run-checks.sh" "$repo" sh -c 'echo ran' 2>"$tmp/lx.err"); code=$?; set -e
+[ "$code" -eq 1 ] && [ "$(field "$out" j.ok)" = false ] && ! grep -qx ran <<< "$(field "$out" j.logTail)" \
+  && grep -q "SURROGENT_CHECKS_REAL_HOME=1 is not supported on Linux" "$tmp/lx.err" \
+  && ok "linux: SURROGENT_CHECKS_REAL_HOME=1 is refused with a clear message, and nothing runs" || bad "linux real-home (exit $code): $out $(cat "$tmp/lx.err")"
+
+# --- the needs-owner marker is never written through a symlink ---
+runS="$tmp/runS"; mkdir -p "$runS"; victim="$tmp/victim.txt"; echo keep > "$victim"; ln -s "$victim" "$runS/needs-owner"
+set +e; SURROGENT_RUN_DIR="$runS" "$scripts/run-checks.sh" "$repo" sh -c 'echo no test command; exit 2' >/dev/null 2>"$tmp/ms.err"; set -e
+[ "$(cat "$victim")" = keep ] && [ -L "$runS/needs-owner" ] && grep -q "symlink" "$tmp/ms.err" \
+  && ok "marker: a symlink at the marker path is refused (the target is not written), with a warning" || bad "marker symlink: $(cat "$victim") $(cat "$tmp/ms.err")"
+skey=$(printf '%s' "$repo" | tr -c 'A-Za-z0-9._' '-'); mkdir -p "$SURROGENT_STATE_DIR"
+ln -s "$victim" "$SURROGENT_STATE_DIR/needs-owner-$skey"
+set +e; "$scripts/run-checks.sh" "$repo" sh -c 'echo no test command; exit 2' >/dev/null 2>"$tmp/ms2.err"; set -e
+[ "$(cat "$victim")" = keep ] && grep -q "symlink" "$tmp/ms2.err" \
+  && ok "marker: a symlink at the state-folder marker path is refused too" || bad "marker state symlink: $(cat "$victim") $(cat "$tmp/ms2.err")"
+rm -f "$SURROGENT_STATE_DIR/needs-owner-$skey"
 
 # --- the no-checks script (SKILL.md step 3.4) ---
 # The exact script the skill writes when nothing can run, taken from SKILL.md itself.

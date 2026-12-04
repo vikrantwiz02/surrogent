@@ -27,7 +27,7 @@
 #    runs with a clean
 #    environment: only PATH, LANG, LC_*, TERM, TMPDIR, CI, USER, LOGNAME, SHELL,
 #    toolchain locations (PNPM_HOME, NVM_DIR, VOLTA_HOME, JAVA_HOME, GOPATH, GOROOT,
-#    GOMODCACHE, GOCACHE, RUSTUP_HOME, PYENV_ROOT, VIRTUAL_ENV, CONDA_PREFIX) and the
+#    RUSTUP_HOME, PYENV_ROOT, VIRTUAL_ENV, CONDA_PREFIX) and the
 #    names listed in $SURROGENT_CHECKS_ENV (space-separated) are kept. Credentials are
 #    never kept, even when listed: GH_TOKEN, GITHUB_TOKEN, GH_ENTERPRISE_TOKEN,
 #    NPM_TOKEN, NODE_AUTH_TOKEN, TWINE_*, CARGO_REGISTRY_TOKEN, AWS_*,
@@ -41,13 +41,17 @@
 #    That is not a boundary: a check can still read the real home by absolute path,
 #    which is what layer 3 is for. Toolchains installed under the real home are passed
 #    by path when they exist and are not already set: NVM_DIR, RUSTUP_HOME and
-#    PYENV_ROOT, which are only read. Caches and stores that need writing (the npm
-#    cache, the pnpm store, GOPATH, GOMODCACHE, GOCACHE, CARGO_HOME) stay in the temp
-#    HOME, because the real home is not writable (layer 3): PNPM_HOME, GOPATH,
-#    GOMODCACHE and GOCACHE are not passed in this mode, and those tools download into
-#    the temp HOME again. SURROGENT_CHECKS_REAL_HOME=1 keeps the real HOME for a
-#    toolchain that cannot cope. Credentials in the environment are still removed, but
-#    every login file under the real HOME that layer 3 does not cover (all of them
+#    PYENV_ROOT, which are only read. PNPM_HOME and GOPATH are not passed in this mode
+#    (they point into the real home, which is not writable). In both modes every tool
+#    cache points into the checks' own cache, $SURROGENT_CHECK_CACHE (default
+#    ~/.surrogent/check-cache, made private if missing): XDG_CACHE_HOME, the npm cache,
+#    the pnpm store, YARN_CACHE_FOLDER, GOCACHE, GOMODCACHE, CARGO_HOME (PATH and
+#    RUSTUP_HOME unchanged), GRADLE_USER_HOME, Maven's local repository (MAVEN_OPTS),
+#    PIP_CACHE_DIR, UV_CACHE_DIR, PLAYWRIGHT_BROWSERS_PATH and BUN_INSTALL_CACHE_DIR;
+#    the parent's values for these are never passed. SURROGENT_CHECKS_REAL_HOME=1
+#    keeps the real HOME (read-only, layer 3) for a toolchain that cannot cope; it is
+#    refused on Linux (see layer 3). Credentials in the environment are still removed,
+#    but every login file under the real HOME that layer 3 does not cover (all of them
 #    where there is no sandbox) is then found by the usual tools.
 #
 # 3. Sandbox. macOS: sandbox-exec. Linux: bwrap when installed (partial; see below).
@@ -58,23 +62,21 @@
 #        /private/var/folders/<xx>/<yyy> (temp and cache folders);
 #      - /dev/null, /dev/zero, /dev/tty, /dev/ttys*, /dev/fd/*, /dev/ptmx,
 #        /dev/random, /dev/urandom and /dev/dtracehelper;
-#      - with SURROGENT_CHECKS_REAL_HOME=1 only, these caches under the real home:
-#        ~/.cache, ~/.npm, ~/Library/Caches, ~/Library/pnpm/store,
-#        ~/.local/share/pnpm/store, ~/.pnpm-store, ~/.cargo/registry, ~/.cargo/git,
-#        ~/go/pkg, ~/.gradle/caches, ~/.m2/repository, ~/.rustup/tmp,
-#        ~/.bun/install/cache and ~/.yarn/berry/cache (a missing one, and the missing
-#        folders above it, can be created). The pnpm entries are the store only: the
-#        rest of PNPM_HOME holds the global commands on PATH. Never writable even
-#        there: npx's and pnpm dlx's package caches, corepack's package managers
-#        (~/.cache/node/corepack) and pre-commit's environments (~/.cache/pre-commit),
-#        because the owner's own commands later run what is in them.
+#      - the checks' own cache ($SURROGENT_CHECK_CACHE, default
+#        ~/.surrogent/check-cache). Only checks, inside this sandbox, ever run what is
+#        in it, so poisoning it can only affect later checks.
+#    The real home is read-only in every mode, its shared caches included (~/.cache,
+#    ~/.npm, ~/.cargo, ~/go/pkg, ~/.m2, ~/.gradle, ~/Library/Caches, ...): the owner's
+#    own tools later run the code in them.
 #    Never writable, in any mode, even inside an allowed folder: shell startup files
 #    (~/.zshrc, ~/.zshenv, ~/.zprofile, ~/.zlogin, ~/.bashrc, ~/.bash_profile,
 #    ~/.profile and similar, ~/.config/fish), ~/.gitconfig, ~/.config/git,
 #    ~/Library/LaunchAgents, every bin folder (each folder on PATH that is not inside
 #    the work tree, ~/bin, ~/.local/bin, ~/.cargo/bin, ~/go/bin, ~/.bun/bin and
 #    similar, /usr/local/bin, /opt/homebrew/bin), the run folder ($SURROGENT_RUN_DIR,
-#    except the work tree inside it), the needs-owner marker and the state folder.
+#    except the work tree inside it), the needs-owner marker, the state folder, and,
+#    when <dir> is a git work tree, every path component named .git under the work
+#    tree (a submodule's gitfile, a nested repository, a new .git anywhere).
 #    Rule order matters, and was established by experiment on macOS 27 (see the
 #    profile below). SURROGENT_CHECKS_TEST_TMPDIR_ONLY=1 narrows temp to $TMPDIR
 #    alone (it only takes permissions away; the tests use it to put a fake home
@@ -130,10 +132,13 @@
 #      keys out of the environment: see the README, "Keep your API key out of the
 #      environment". Do not put secrets in command-line arguments either.
 #    - Linux: bwrap when installed: the whole filesystem read-only (--ro-bind / /),
-#      /dev as a device bind, writable binds for the same allowlist (a cache must
-#      already exist to be bound), read-only binds again for the git dirs, the run
-#      folder and the state folder (where they exist) and the existing bin folders,
-#      startup files and other never-writable paths inside an allowed folder. The
+#      /dev as a device bind, writable binds for the same allowlist, read-only binds
+#      again for the git dirs, every existing .git in the work tree, the run folder
+#      and the state folder (where they exist) and the existing bin folders, startup
+#      files and other never-writable paths inside an allowed folder. These only
+#      cover paths that exist: a .git a check creates is not covered, and with a
+#      writable real home a missing startup file could be created, so
+#      SURROGENT_CHECKS_REAL_HOME=1 is refused on Linux. The
 #      credential paths are masked at their resolved locations (folders with tmpfs,
 #      files and the agent socket with /dev/null), in new pid and IPC namespaces
 #      with a fresh /proc, so other processes, and their environments, are
@@ -155,15 +160,18 @@
 #    anything it runs inherits the parent's environment.
 #
 # Git. Every git command this script runs itself (outside the sandbox) has
-# core.fsmonitor off, and status and hash-object also run with core.hooksPath=/dev/null,
-# GIT_CONFIG_GLOBAL=/dev/null and GIT_CONFIG_NOSYSTEM=1, so a planted fsmonitor, hook or
-# filter never runs here. (rev-parse and config --get, which run no hook, fsmonitor or
+# core.fsmonitor off, and status, ls-files and hash-object also run with
+# core.hooksPath=/dev/null, submodule.recurse=false, core.sshCommand=false,
+# protocol.file.allow=never, GIT_CONFIG_GLOBAL=/dev/null and GIT_CONFIG_NOSYSTEM=1 (and
+# status with --ignore-submodules=all), so a planted fsmonitor, hook or filter never
+# runs here. (rev-parse and config --get, which run no hook, fsmonitor or
 # filter, keep the normal config: they must see the real core.hooksPath and
 # safe.directory.) Before the command, the absolute git dir, common dir (real paths) and
 # hooks path (git rev-parse --git-path hooks) are recorded; afterwards they are resolved
 # again before any other git command runs. If any differs, or the hooks fingerprint (the
-# core.hooksPath setting and the content of the common hooks/ folder and the hooks path,
-# which may be in the work tree, such as .husky) differs, the run fails with
+# core.hooksPath setting, the content of the common hooks/ folder and the hooks path,
+# which may be in the work tree, such as .husky, and each submodule's .git) differs, the
+# run fails with
 # "checks changed git hooks — needs owner", on every platform, sandbox or not.
 #
 # Needs-owner marker. When the run fails with "checks changed git hooks — needs owner",
@@ -174,7 +182,9 @@
 # ~/.surrogent/state) and <key> is the real path of $SURROGENT_MARKER_REPO (default: the
 # git toplevel of <dir>, else <dir>) with every character outside A-Za-z0-9._ replaced
 # by "-". record-round.sh and `surrogent-brain next` stop the run for the owner when it
-# exists. Checks cannot write or remove it (layer 3). Only the owner deletes it.
+# exists. Checks cannot write or remove it (layer 3). Only the owner deletes it. A
+# symlink at the marker path or a marker folder reached through one is refused (a
+# warning instead), so the marker is never written through a link.
 #
 # Stopping. The command runs in a process group of its own; when it ends, on exit and on
 # INT/TERM, the whole group is stopped (TERM, then KILL). A watcher outside that group
@@ -299,6 +309,18 @@ if [ -n "$f" ]; then
   done < "$f"
 fi
 
+# --- Linux: no real-HOME mode ---
+# bwrap's read-only binds and masks only cover paths that exist, so with the real home
+# writable a missing startup file or credential path could be created. Linux support is
+# partial and untested, so real-HOME mode is refused there.
+if [ "$real_mode" -eq 1 ] && [ "$(uname -s)" != Darwin ]; then
+  msg="run-checks.sh: refused: SURROGENT_CHECKS_REAL_HOME=1 is not supported on Linux (the sandbox cannot protect paths in the real home that do not exist yet). Run without it."
+  echo "$msg" >&2
+  printf '%s\n' "$msg" > "$log"
+  emit 126 ""
+  exit 1
+fi
+
 # --- credential-free environment ---
 denied() {
   case "$1" in
@@ -309,17 +331,22 @@ denied() {
   return 1
 }
 keep=(PATH LANG LC_ALL LC_CTYPE LC_MESSAGES TERM TMPDIR CI USER LOGNAME SHELL
-  PNPM_HOME NVM_DIR VOLTA_HOME JAVA_HOME GOPATH GOROOT GOMODCACHE GOCACHE RUSTUP_HOME
+  PNPM_HOME NVM_DIR VOLTA_HOME JAVA_HOME GOPATH GOROOT RUSTUP_HOME
   PYENV_ROOT VIRTUAL_ENV CONDA_PREFIX)
+# Set below to the checks' own cache, never taken from the parent or $SURROGENT_CHECKS_ENV.
+cache_vars=" XDG_CACHE_HOME npm_config_cache NPM_CONFIG_CACHE pnpm_config_store_dir npm_config_store_dir PNPM_STORE_DIR YARN_CACHE_FOLDER
+  GOCACHE GOMODCACHE CARGO_HOME GRADLE_USER_HOME MAVEN_OPTS PIP_CACHE_DIR UV_CACHE_DIR PLAYWRIGHT_BROWSERS_PATH
+  BUN_INSTALL_CACHE_DIR "
 # shellcheck disable=SC2206  # word-splitting the name list is intended
 keep+=(${SURROGENT_CHECKS_ENV:-})
 envargs=()
 for name in "${keep[@]}"; do
   case "$name" in ''|*[!A-Za-z0-9_]*) continue ;; esac
   denied "$name" && continue
-  # With the temp HOME, caches and stores that need writing stay in it (the real home
-  # is not writable), so the locations that would point them elsewhere are not passed.
-  if [ "$real_mode" -eq 0 ]; then case "$name" in PNPM_HOME|GOPATH|GOMODCACHE|GOCACHE) continue ;; esac; fi
+  case "$cache_vars" in *[[:space:]]"$name"[[:space:]]*) continue ;; esac
+  # With the temp HOME, PNPM_HOME and GOPATH (global commands, go install) would point
+  # into the real home, which is not writable; they are not passed.
+  if [ "$real_mode" -eq 0 ]; then case "$name" in PNPM_HOME|GOPATH) continue ;; esac; fi
   if [ -n "${!name+x}" ]; then envargs+=("$name=${!name}"); fi
 done
 
@@ -409,8 +436,14 @@ inside() { case "$1/" in "$2"/*) return 0 ;; esac; return 1; }
 # gread: rev-parse and config --get only; they run no hook, fsmonitor or filter, and
 # must see the real core.hooksPath (repository and global) and safe.directory.
 gread() { git -c core.fsmonitor=false "$@"; }
-# gsafe: every other git command here; nothing from any config file can run.
-gsafe() { GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -c core.fsmonitor=false -c core.hooksPath=/dev/null "$@"; }
+# gsafe: every other git command here (status, ls-files, hash-object); nothing from any
+# config file can run, it never goes into a submodule, and no transport could start
+# (ssh command "false", no file protocol). diff.external is not set to empty: git then
+# tries to run an empty command, and none of these commands diff anyway.
+gsafe() {
+  GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -c core.fsmonitor=false -c core.hooksPath=/dev/null \
+    -c submodule.recurse=false -c core.sshCommand=false -c protocol.file.allow=never "$@"
+}
 # git_where: the absolute real git dir, the common dir and the hooks path git would use,
 # one per line; fails when they cannot be resolved.
 git_where() {
@@ -471,6 +504,25 @@ hooks_fingerprint() {
     while IFS= read -r f; do [ -f "$f" ] && printf '%s\n' "$f"; done <<< "$list" \
       | gsafe -C "$dir" hash-object --no-filters --stdin-paths 2>/dev/null
   done
+  # Submodules (gitlinks in the index): each one's .git, a gitfile naming its git dir or
+  # a folder, and whether the submodule folder or its .git is a symlink. Pointing one at
+  # a planted git dir would make git run that config's fsmonitor or hooks there. (The
+  # sandbox makes every .git in the work tree read-only; this catches it without one.)
+  [ -n "$git_top" ] || return 0
+  local m p g
+  while IFS= read -r -d '' m; do
+    p="$git_top/${m#*$'\t'}"; g="$p/.git"
+    printf 'sub %s\n' "${p#"$git_top"/}"
+    if [ -L "$p" ]; then printf 'l -> %s\n' "$(readlink "$p")"; fi
+    if [ -L "$g" ]; then printf 'l .git -> %s\n' "$(readlink "$g")"
+    elif [ -f "$g" ]; then printf 'f .git %s\n' "$(cksum < "$g")"
+    elif [ -d "$g" ]; then
+      printf 'd .git config %s\n' "$( [ -f "$g/config" ] && cksum < "$g/config")"
+      find "$g/hooks" -print 2>/dev/null | LC_ALL=C sort | while IFS= read -r f; do
+        if [ -f "$f" ]; then printf 'h %s %s\n' "${f#"$g"/}" "$(cksum < "$f")"; else printf 'h %s\n' "${f#"$g"/}"; fi
+      done
+    else echo 'absent .git'; fi
+  done < <(gsafe -C "$git_top" ls-files --stage -z 2>/dev/null | LC_ALL=C grep -z '^160000 ')
   return 0
 }
 
@@ -489,9 +541,17 @@ elif [ -n "$state_dir" ]; then
   marker="$state_dir/needs-owner-$(printf '%s' "$key_src" | tr -c 'A-Za-z0-9._' '-')"
 fi
 # needs_owner <reason> <detail>: writes the marker, reason on the first line.
+# A symlink at the marker path, or a marker folder that is (or now resolves through) a
+# symlink, is refused: writing through it would write wherever it points.
 needs_owner() {
   [ -n "$marker" ] || return 0
-  if mkdir -p "$(dirname "$marker")" 2>/dev/null && printf '%s\n%s\n' "$1" "$2" > "$marker" 2>/dev/null; then
+  local md; md=$(dirname "$marker")
+  mkdir -p "$md" 2>/dev/null
+  if [ -L "$marker" ] || [ -L "$md" ] || [ "$(cd "$md" 2>/dev/null && pwd -P)" != "$md" ]; then
+    warn "refused to write the needs-owner marker $marker: it, or its folder, is a symlink. Needs owner: $1"
+    return 0
+  fi
+  if printf '%s\n%s\n' "$1" "$2" > "$marker" 2>/dev/null; then
     echo "run-checks.sh: needs-owner marker written: $marker (only the owner deletes it)" >&2
   else
     warn "could not write the needs-owner marker $marker"
@@ -516,25 +576,25 @@ if [ "${SURROGENT_CHECKS_TEST_TMPDIR_ONLY:-}" != "1" ]; then
 fi
 work_dirs=("$work")
 [ -n "$git_top" ] && [ "$git_top" != "$work" ] && work_dirs+=("$git_top")
-# Real-HOME mode only: the cache allowlist. Missing folders between the home and a cache
-# may be created (literal allow on each), nothing else in them.
-cache_rel=(.cache .npm Library/Caches Library/pnpm/store .local/share/pnpm/store .pnpm-store .cargo/registry .cargo/git
-  go/pkg .gradle/caches .m2/repository .rustup/tmp .bun/install/cache .yarn/berry/cache)
-cache_dirs=(); cache_anc=()
-if [ "$real_mode" -eq 1 ] && [ -d "$real_home" ]; then
-  rh=$(cd "$real_home" && pwd -P); canon_known+="$rh"$'\n'
-  for c in "${cache_rel[@]}"; do
-    canon "$rh/$c"; cache_dirs+=("$CANON")
-    a=$(dirname "$rh/$c")
-    while [ "${#a}" -gt "${#rh}" ]; do if [ ! -e "$a" ]; then canon "$a"; cache_anc+=("$CANON"); fi; a=${a%/*}; done
-  done
+# The checks' own cache, persistent across runs: every tool cache is pointed at a
+# subfolder of it (see the environment below), in both modes. Only checks, inside this
+# sandbox, ever run what is in it, so poisoning it can only affect later checks. The
+# real home's shared caches (~/.cache, ~/.npm, ~/.cargo, ~/go/pkg, ~/.m2, ~/.gradle,
+# ...) are read-only to checks: the owner's own tools run the code in them.
+# Only the folder itself is made here (outside the sandbox); the tools make their
+# subfolders, so nothing a check left in it (a symlink) is ever followed out here.
+check_cache=${SURROGENT_CHECK_CACHE:-}
+if [ -z "$check_cache" ] && [ -n "$real_home" ]; then check_cache="$real_home/.surrogent/check-cache"; fi
+if [ -n "$check_cache" ]; then
+  if [ ! -d "$check_cache" ]; then (umask 077 && mkdir -p "$check_cache") 2>/dev/null; fi
+  if [ -d "$check_cache" ]; then check_cache=$(cd "$check_cache" && pwd -P)
+  else warn "could not create the checks' cache $check_cache; tools use their default caches"; check_cache=""; fi
 fi
 # Never writable, even inside an allowed folder, relative to each home (the sandbox's
 # real home and $HOME, when they differ).
 never_rel=(.zshrc .zshenv .zprofile .zlogin .zlogout .bashrc .bash_profile .bash_login .bash_logout .profile
   .kshrc .mkshrc .cshrc .tcshrc .login .logout .inputrc .config/fish .config/nushell .config/powershell
-  .gitconfig .config/git Library/LaunchAgents
-  .npm/_npx .cache/node/corepack .cache/pre-commit Library/Caches/pnpm/dlx .cache/pnpm/dlx)
+  .gitconfig .config/git Library/LaunchAgents)
 bin_rel=(bin .local/bin .cargo/bin go/bin .bun/bin .deno/bin .volta/bin .npm-global/bin .yarn/bin .pyenv/shims
   .pyenv/bin .rbenv/shims .nodenv/shims .asdf/shims)
 never=(); bins=()
@@ -553,19 +613,15 @@ for b in ${path_dirs[@]+"${path_dirs[@]}"}; do
   case "$b" in /*) if [ -d "$b" ]; then canon "${b%/}"; bins+=("$CANON"); fi ;; esac
 done
 # A bin folder inside the work tree is the project's own (node_modules/.bin), and one
-# that holds the work tree, a temp folder or the temp HOME cannot be denied without
-# denying those; both are skipped. One that holds an allowed cache (PNPM_HOME holds the
-# pnpm store) is denied before the cache allow (bins_outer); every other one after it.
-bins_outer=(); bins_plain=()
+# that holds the work tree, a temp folder, the temp HOME or the checks' cache cannot be
+# denied without denying those; both are skipped.
+bins_plain=()
 for b in ${bins[@]+"${bins[@]}"}; do
   [ -n "$b" ] && [ "$b" != / ] || continue
   skip=0
   for w in "${work_dirs[@]}"; do inside "$b" "$w" && skip=1; done
-  for w in "${work_dirs[@]}" ${tmp_dirs[@]+"${tmp_dirs[@]}"}; do inside "$w" "$b" && skip=1; done
-  [ "$skip" -eq 0 ] || continue
-  outer=0
-  for c in ${cache_dirs[@]+"${cache_dirs[@]}"}; do inside "$c" "$b" && outer=1; done
-  if [ "$outer" -eq 1 ]; then bins_outer+=("$b"); else bins_plain+=("$b"); fi
+  for w in "${work_dirs[@]}" ${tmp_dirs[@]+"${tmp_dirs[@]}"} ${check_cache:+"$check_cache"}; do inside "$w" "$b" && skip=1; done
+  [ "$skip" -eq 0 ] && bins_plain+=("$b")
 done
 
 # Socket folders, relative to the real home: agent and container-daemon sockets live
@@ -636,8 +692,8 @@ elif [ "$(uname -s)" = Darwin ]; then
     #   3. A rule without a filter is only the fallback: "(allow file-write* A)" then
     #      "(deny file-write*)" still allows A.
     # Hence the order: deny every write (fallback), allow devices and temp, deny the run
-    # folder, allow the work tree, deny bin folders that hold a cache, allow the caches,
-    # then deny everything that must never be written. Every write rule uses
+    # folder, allow the work tree and the checks' cache, then deny everything that must
+    # never be written (a require-all of a subpath and a regex counts as a filter too). Every write rule uses
     # file-write*, which covers creating, writing, removing, renaming (both ends), hard
     # links, clones, chmod, utimes, xattrs, fifos and socket files (all probed).
     params=(-D "REAL_HOME=$sandbox_home")
@@ -659,16 +715,21 @@ elif [ "$(uname -s)" = Darwin ]; then
     pp TMP subpath ${tmp_dirs[@]+"${tmp_dirs[@]}"}; profile+="$filters)"
     if [ -n "$run_dir" ]; then pp RUN subpath "$run_dir"; profile+=$'\n(deny file-write*'"$filters)"; fi
     pp WORK subpath "${work_dirs[@]}"; profile+=$'\n(allow file-write*'"$filters)"
-    if [ ${#bins_outer[@]} -gt 0 ]; then pp OBIN subpath "${bins_outer[@]}"; profile+=$'\n(deny file-write*'"$filters)"; fi
-    if [ ${#cache_dirs[@]} -gt 0 ]; then
-      pp CACHE subpath "${cache_dirs[@]}"; f1=$filters
-      f2=""; if [ ${#cache_anc[@]} -gt 0 ]; then pp CANC literal "${cache_anc[@]}"; f2=$filters; fi
-      profile+=$'\n(allow file-write*'"$f1$f2)"
-    fi
+    if [ -n "$check_cache" ]; then pp CC subpath "$check_cache"; profile+=$'\n(allow file-write*'"$filters)"; fi
     nv=(${never[@]+"${never[@]}"} ${bins_plain[@]+"${bins_plain[@]}"} ${git_protect[@]+"${git_protect[@]}"})
     if [ -n "$marker" ]; then canon "$marker"; nv+=("$CANON"); fi
     [ -n "$state_dir" ] && nv+=("$state_dir")
-    pp NEVER subpath "${nv[@]}"; profile+=$'\n(deny file-write*'"$filters)"
+    pp NEVER subpath "${nv[@]}"; profile+=$'\n(deny file-write*'"$filters"
+    # Any path component named .git under the work tree: a submodule's sub/.git gitfile,
+    # a nested repository's .git folder, or a new .git anywhere. Redirecting one to a
+    # planted git dir would run its fsmonitor or hooks the next time git runs there.
+    # (require-all of a subpath parameter and a constant regex: no path is ever spliced
+    # into a regex. Probed: .gitignore, .github and x.git stay writable.) Only when <dir>
+    # is a git work tree: verify-clean.sh clones into a plain temp folder.
+    [ "$is_git" -eq 1 ] && for w in "${work_dirs[@]}"; do
+      params+=(-D "GW_$i=$w"); profile+=$'\n  (require-all (subpath (param "GW_'"$i"'")) (regex #"/\.git(/|$)"))'; i=$((i + 1))
+    done
+    profile+=')'
     # Credential paths: no reading, writing or connecting.
     profile+=$'\n(deny file-read* file-write* network-outbound'
     for entry in "${cred_paths[@]}"; do
@@ -734,9 +795,17 @@ elif command -v bwrap >/dev/null 2>&1; then
     rw ${tmp_dirs[@]+"${tmp_dirs[@]}"}
     [ -n "$run_dir" ] && ro "$run_dir"
     rw "${work_dirs[@]}"
-    ro ${bins_outer[@]+"${bins_outer[@]}"}
-    rw ${cache_dirs[@]+"${cache_dirs[@]}"}
+    [ -n "$check_cache" ] && rw "$check_cache"
     ro ${never[@]+"${never[@]}"} ${bins_plain[@]+"${bins_plain[@]}"} ${git_protect[@]+"${git_protect[@]}"}
+    # Every .git that exists in the work tree now (submodules, nested repositories;
+    # node_modules skipped). bwrap has no pattern rules, so a new .git made by a check is
+    # not covered here; the submodule fingerprint above still catches a changed one.
+    [ "$is_git" -eq 1 ] && for w in "${work_dirs[@]}"; do
+      while IFS= read -r -d '' g; do ro "$g"; done < <(find "$w" -name node_modules -prune -o -name .git -print0 2>/dev/null)
+    done
+    # The masks below and the read-only binds above only cover paths that exist. In the
+    # default mode that is enough: the real home is never bound writable, so a missing
+    # path there cannot be created. Real-HOME mode is refused on Linux for that reason.
     [ -n "$marker" ] && ro "$marker"
     [ -n "$state_dir" ] && ro "$state_dir"
     # The per-user runtime folder: agent sockets (gpg, gnome-keyring, gcr), the session
@@ -829,6 +898,20 @@ else
   set_if_dir NVM_DIR "$real_home/.nvm"
   set_if_dir RUSTUP_HOME "$real_home/.rustup"
   set_if_dir PYENV_ROOT "$real_home/.pyenv"
+fi
+# Every tool cache goes to a subfolder of the checks' own cache, in both modes. pnpm 11
+# reads the store from pnpm_config_store_dir, older pnpm from npm_config_store_dir (npm
+# warns that it does not know that one; harmless). CARGO_HOME
+# moves too (its registry and git checkouts are code); PATH is unchanged, so cargo and
+# rustup still resolve, and RUSTUP_HOME stays the real (read-only) one.
+if [ -n "$check_cache" ]; then
+  envargs+=("XDG_CACHE_HOME=$check_cache/xdg" "npm_config_cache=$check_cache/npm"
+    "pnpm_config_store_dir=$check_cache/pnpm-store" "npm_config_store_dir=$check_cache/pnpm-store"
+    "PNPM_STORE_DIR=$check_cache/pnpm-store"
+    "YARN_CACHE_FOLDER=$check_cache/yarn" "GOCACHE=$check_cache/go-build" "GOMODCACHE=$check_cache/go-mod"
+    "CARGO_HOME=$check_cache/cargo" "GRADLE_USER_HOME=$check_cache/gradle" "MAVEN_OPTS=-Dmaven.repo.local=$check_cache/m2"
+    "PIP_CACHE_DIR=$check_cache/pip" "UV_CACHE_DIR=$check_cache/uv" "PLAYWRIGHT_BROWSERS_PATH=$check_cache/ms-playwright"
+    "BUN_INSTALL_CACHE_DIR=$check_cache/bun")
 fi
 : > "$log.npmrc"
 envargs+=(GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=credential.helper GIT_CONFIG_VALUE_0=
