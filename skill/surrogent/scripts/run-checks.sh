@@ -7,8 +7,8 @@
 # Exits 0 when the command passed, 1 when it failed or was refused, 2 on bad usage.
 #
 # Three layers keep checks local. Layers 1 and 2 prevent accidents; only layer 3
-# enforces anything, and only for the listed credential files, SSH agent sockets and
-# (with the limit noted below) other processes.
+# enforces anything, and only for the listed credential files, the agent sockets
+# named below and (on macOS, without their environments; see below) other processes.
 #
 # 1. Tripwire (advisory). The script a shell will execute is scanned before anything
 #    runs: the file argument of bash/sh/zsh/dash/ksh (as in "bash checks.sh"), or the
@@ -54,23 +54,50 @@
 #    a symlinked folder, is also denied at its resolved target, as is the target of
 #    any symlink up to two levels inside a listed folder.
 #    - macOS: sandbox-exec with a profile that allows everything else. The home,
-#      resolved targets and agent socket are passed with -D, never spliced into the
-#      profile text. The profile also denies:
+#      resolved targets, ancestors and agent socket are passed with -D, never spliced
+#      into the profile text. The profile also denies:
+#        * renaming or replacing any folder above a protected path, up to and
+#          including the home (file-write-unlink and file-write-create on each
+#          ancestor), so "mv ~/.docker ~/.d2" cannot move a credential out from
+#          under its deny. Other files and folders can still be created and renamed;
+#        * connecting to unix sockets under ~/Library/Group Containers and
+#          ~/Library/Containers (1Password, Secretive and other app agents; this
+#          includes Docker Desktop's socket, which would let a check mount the home),
+#          ~/.1password and ~/.gnupg (gpg-agent);
 #        * connecting to SSH agents: the parent's $SSH_AUTH_SOCK (and its resolved
 #          target) and the per-user launchd socket folders /private/tmp/com.apple.launchd.*;
 #        * process inspection of anything but the command itself and its direct
 #          children (process-info*: pid info, executable paths, open files);
 #        * mach-lookup of com.apple.SecurityServer, so the keychain cannot be queried.
-#      git, node and pnpm work under it. Not covered on macOS: the kernel hands any
-#      same-user process the argv of other processes (sysctl KERN_PROCARGS2) and no
-#      sandbox rule mediates that, so do not put secrets in command-line arguments.
-#      The environment of other processes is not readable: the kernel strips it from
-#      KERN_PROCARGS2, and setuid tools such as ps cannot be run inside the sandbox.
+#      git, node and pnpm work under it.
+#      NOT covered on macOS: any same-user process can read the argv AND the full
+#      environment of other same-user processes that are not Apple platform binaries
+#      (sysctl KERN_PROCARGS2). That includes node and the claude binary, so a check
+#      can read ANTHROPIC_API_KEY, GH_TOKEN and the like from the claude process that
+#      started it, or from any shell or tool holding them. No sandbox-exec rule
+#      mediates that sysctl. Removing credentials from the checks' own environment
+#      (layer 2) does not help, because the parent still holds them. So this script
+#      warns on stderr (variable names only, never values) when its own inherited
+#      environment holds credential variables, and SURROGENT_REQUIRE_CLEAN_PARENT_ENV=1
+#      turns that warning into a refusal (ok false, exitCode 126). The fix is to keep
+#      keys out of the environment: see the README, "Keep your API key out of the
+#      environment". Do not put secrets in command-line arguments either.
 #    - Linux: bwrap when installed, binding the whole filesystem, masking those paths
 #      at their resolved locations (folders with tmpfs, files and the agent socket
 #      with /dev/null), in new pid and IPC namespaces with a fresh /proc, so other
-#      processes are invisible. Without bwrap, or where bwrap cannot start, a
-#      one-line warning is printed and the checks run without it.
+#      processes, and their environments, are invisible. Mounts move with a renamed
+#      folder, so renaming an ancestor does not unmask anything. The per-user runtime
+#      folder ($XDG_RUNTIME_DIR, else /run/user/<uid>) is replaced by an empty tmpfs:
+#      it holds the gpg-agent, gnome-keyring and gcr sockets, the session D-Bus (and
+#      with it the Secret Service), podman's auth.json and rootless docker's socket,
+#      none of which a local check needs. If the checks folder or TMPDIR lies inside
+#      it, only gnupg, keyring, gcr, bus, *agent*, containers, docker.sock and podman
+#      in it are masked instead. OpenSSH agent folders /tmp/ssh-* owned by the user
+#      are masked too. Without bwrap, or where bwrap cannot start, a one-line
+#      warning is printed and the checks run without it; then, as when no pid
+#      namespace can be made, other processes' environments (/proc/<pid>/environ)
+#      are readable and the credential-variable warning above applies too.
+#      Not tested here: the development machine has no bwrap.
 #    - SURROGENT_CHECKS_NO_SANDBOX=1 turns layer 3 off, with a warning.
 #    The command is started through env -i, so neither the sandbox wrapper nor
 #    anything it runs inherits the parent's environment.
@@ -209,6 +236,7 @@ cred_paths=(
   .terraform.d/credentials.tfrc.json
 )
 sandbox=()
+procs_isolated=0   # 1 when other processes (and their environments) are hidden
 sandbox_home=${SURROGENT_REAL_HOME:-$real_home}
 if [ -n "$sandbox_home" ] && [ -d "$sandbox_home" ]; then sandbox_home=$(cd "$sandbox_home" && pwd -P); fi
 warn() { echo "run-checks.sh: warning: $*" >&2; }
@@ -242,6 +270,27 @@ if [ -n "$sandbox_home" ]; then
     if [ -d "$p" ]; then
       while IFS= read -r l; do add_resolved "$l"; done < <(find "$p/" -maxdepth 2 -type l 2>/dev/null)
     fi
+  done
+fi
+# Ancestors: renaming a folder above a protected path would move the credential out
+# from under its deny (mv ~/.docker ~/.d2). Every folder between the home and each
+# registry entry, the home itself, and every folder above a resolved target (up to,
+# not including, /) gets a rename and replace deny. Only paths, never profile text.
+ancestors=()
+anc_seen=$'\n'
+add_ancestor() { # add_ancestor <folder>
+  case "$anc_seen" in *$'\n'"$1"$'\n'*) return 0 ;; esac
+  anc_seen+="$1"$'\n'; ancestors+=("$1")
+}
+if [ -n "$sandbox_home" ]; then
+  add_ancestor "$sandbox_home"
+  for entry in "${cred_paths[@]}"; do
+    a=$(dirname "$sandbox_home/${entry%/}")
+    while [ "${#a}" -gt "${#sandbox_home}" ]; do add_ancestor "$a"; a=$(dirname "$a"); done
+  done
+  for r in ${resolved[@]+"${resolved[@]}"}; do
+    a=$(dirname "${r#?:}")
+    while [ "$a" != / ] && [ "$a" != . ]; do add_ancestor "$a"; a=$(dirname "$a"); done
   done
 fi
 # The parent's SSH agent socket, for the sandbox to block (the variable itself is
@@ -278,8 +327,24 @@ elif [ "$(uname -s)" = Darwin ]; then
       i=$((i + 1))
     done
     profile+=')'
-    # SSH agents: the per-user launchd socket folders, and the parent's agent socket.
+    # No renaming or replacing a folder above a protected path (rename needs
+    # file-write-unlink on its source, so that alone stops the move; file-write-create
+    # stops something else being moved into the folder's place).
+    # (A deny with no filter would deny everything, so it is only added with paths.)
+    if [ ${#ancestors[@]} -gt 0 ]; then
+      profile+=$'\n(deny file-write-unlink file-write-create'
+      i=0
+      for a in "${ancestors[@]}"; do
+        params+=(-D "ANC_$i=$a"); profile+=$'\n  (literal (param "ANC_'$i'"))'; i=$((i + 1))
+      done
+      profile+=')'
+    fi
+    # Agent sockets: app containers (1Password, Secretive), ~/.1password, ~/.gnupg,
+    # the per-user launchd socket folders, and the parent's SSH agent socket.
     profile+=$'\n(deny network-outbound (regex #"^/private/tmp/com\\.apple\\.launchd\\.[^/]+/")'
+    for s in "Library/Group Containers" "Library/Containers" .1password .gnupg; do
+      profile+=$'\n  (subpath (string-append (param "REAL_HOME") "/'"$s"'"))'
+    done
     i=0
     for s in ${agent_socks[@]+"${agent_socks[@]}"}; do
       params+=(-D "AGENT_SOCK_$i=$s"); profile+=$'\n  (literal (param "AGENT_SOCK_'$i'"))'; i=$((i + 1))
@@ -296,7 +361,7 @@ elif command -v bwrap >/dev/null 2>&1; then
   bw=(bwrap --dev-bind / / --die-with-parent)
   isolate=(--unshare-pid --proc /proc --unshare-ipc)
   if bwrap --dev-bind / / "${isolate[@]}" true >/dev/null 2>&1; then
-    sandbox=("${bw[@]}" "${isolate[@]}")
+    sandbox=("${bw[@]}" "${isolate[@]}"); procs_isolated=1
   elif bwrap --dev-bind / / true >/dev/null 2>&1; then
     warn "bwrap cannot create a pid namespace here; checks can see other processes"
     sandbox=("${bw[@]}")
@@ -304,21 +369,76 @@ elif command -v bwrap >/dev/null 2>&1; then
     warn "bwrap cannot start here; checks run without the credential-path sandbox"
   fi
   if [ ${#sandbox[@]} -gt 0 ]; then
+    # The per-user runtime folder: agent sockets (gpg, gnome-keyring, gcr), the session
+    # D-Bus (Secret Service), podman auth and rootless docker. Replaced whole by an
+    # empty tmpfs, unless the checks folder or TMPDIR is inside it; then only the
+    # known entries are masked. Any other mask under a replaced folder is skipped,
+    # because bwrap would have to create its parent inside the empty tmpfs.
+    rt=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+    rt_whole=""
+    inside() { case "$1/" in "$2"/*) return 0 ;; esac; return 1; }
+    if [ -d "$rt" ] && rt=$(resolve "$rt") && [ -n "$rt" ] && [ "$rt" != / ]; then
+      dir_abs=$(cd "$dir" && pwd -P); tmp_abs=$(resolve "${TMPDIR:-/tmp}") || tmp_abs=""
+      if inside "$dir_abs" "$rt" || { [ -n "$tmp_abs" ] && inside "$tmp_abs" "$rt"; }; then
+        for e in "$rt"/gnupg "$rt"/keyring "$rt"/gcr "$rt"/bus "$rt"/*agent* "$rt"/containers "$rt"/docker.sock "$rt"/podman; do
+          if [ -d "$e" ] && [ ! -L "$e" ]; then sandbox+=(--tmpfs "$e"); elif [ -e "$e" ]; then sandbox+=(--ro-bind /dev/null "$e"); fi
+        done
+      else
+        sandbox+=(--tmpfs "$rt"); rt_whole=$rt
+      fi
+    fi
+    # OpenSSH's own agent folders (/tmp/ssh-XXXX/agent.<pid>) that belong to this user.
+    sshdirs=()
+    for d in /tmp/ssh-*; do [ -d "$d" ] && [ -O "$d" ] && [ ! -L "$d" ] && sshdirs+=("$(resolve "$d")"); done
+    mask() { # mask d|f <path>
+      if [ -n "$rt_whole" ] && inside "$2" "$rt_whole"; then return 0; fi
+      if [ "$1" = d ]; then sandbox+=(--tmpfs "$2"); else sandbox+=(--ro-bind /dev/null "$2"); fi
+    }
+    for d in ${sshdirs[@]+"${sshdirs[@]}"}; do [ -n "$d" ] && mask d "$d"; done
     # Mounts follow symlinks, so each listed path is masked at its resolved location.
     for entry in "${cred_paths[@]}"; do
       p="$sandbox_home/${entry%/}"
       [ -e "$p" ] || continue
       r=$(resolve "$p") || continue
-      if [ -d "$r" ]; then sandbox+=(--tmpfs "$r"); elif [ -f "$r" ]; then sandbox+=(--ro-bind /dev/null "$r"); fi
+      if [ -d "$r" ]; then mask d "$r"; elif [ -f "$r" ]; then mask f "$r"; fi
     done
     for r in ${resolved[@]+"${resolved[@]}"}; do
-      case "$r" in d:*) sandbox+=(--tmpfs "${r#d:}") ;; *) sandbox+=(--ro-bind /dev/null "${r#f:}") ;; esac
+      case "$r" in d:*) mask d "${r#d:}" ;; *) mask f "${r#f:}" ;; esac
     done
-    for s in ${agent_socks[@]+"${agent_socks[@]}"}; do [ -S "$s" ] && sandbox+=(--ro-bind /dev/null "$s"); done
+    for s in ${agent_socks[@]+"${agent_socks[@]}"}; do
+      [ -S "$s" ] || continue
+      skip=0; for d in ${sshdirs[@]+"${sshdirs[@]}"}; do inside "$s" "$d" && skip=1; done
+      [ "$skip" -eq 1 ] || mask f "$s"
+    done
   fi
 else
   warn "bwrap not found; checks run without the credential-path sandbox"
 fi
+
+# --- credentials in the parent's environment ---
+# They are already removed from the checks' environment, but this script inherited
+# them, so the processes that started it (claude, a shell) hold them too. Where other
+# processes are visible (macOS always: KERN_PROCARGS2 returns the environment of any
+# same-user non-Apple binary, claude included; Linux without a pid namespace:
+# /proc/<pid>/environ), a check can read them there. Names only, never values.
+parent_creds=()
+for name in ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN GH_TOKEN GITHUB_TOKEN \
+  GH_ENTERPRISE_TOKEN NPM_TOKEN NODE_AUTH_TOKEN AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN \
+  CARGO_REGISTRY_TOKEN TWINE_PASSWORD; do
+  [ -n "${!name:-}" ] && parent_creds+=("$name")
+done
+if [ ${#parent_creds[@]} -gt 0 ] && [ "$procs_isolated" -eq 0 ]; then
+  creds_msg="credential variables are set in the environment that started the checks: ${parent_creds[*]}. They are removed from the checks' own environment, but the parent processes (claude, your shell) still hold them, and on this system a check can read another process's environment. Keep keys out of the environment instead (README: \"Keep your API key out of the environment\"; macOS Keychain plus Claude Code's apiKeyHelper, gh auth login)."
+  if [ "${SURROGENT_REQUIRE_CLEAN_PARENT_ENV:-}" = "1" ]; then
+    echo "run-checks.sh: refused: $creds_msg" >&2
+    printf 'run-checks.sh: refused (SURROGENT_REQUIRE_CLEAN_PARENT_ENV=1): credential variables in the parent environment: %s\n' \
+      "${parent_creds[*]}" > "$log"
+    emit 126 ""
+    exit 1
+  fi
+  warn "$creds_msg Set SURROGENT_REQUIRE_CLEAN_PARENT_ENV=1 to refuse instead."
+fi
+
 if [ "${SURROGENT_CHECKS_REAL_HOME:-}" = "1" ] && [ -n "$real_home" ]; then
   envargs+=("HOME=$real_home")
 else

@@ -28,6 +28,29 @@ The overlay needs a `config.yaml` (copy `config/config.yaml` and add `~/.surroge
 
 Then, in Claude Code inside a repository, run `/surrogent <your task>`. Each run keeps its files in `~/.surrogent/runs/`.
 
+## Keep your API key out of the environment
+
+Surrogent runs each project's own checks (build, lint, tests), which means running code from someone else's repository. It removes credentials from the checks' environment and sandboxes the usual login files, agent sockets and keychain. One thing no macOS sandbox rule can block: a program running as you can read the environment of your other programs that are not part of macOS itself, `claude` included. If `ANTHROPIC_API_KEY`, `GH_TOKEN`, `NPM_TOKEN`, `AWS_SECRET_ACCESS_KEY` or a similar variable is exported in the shell that starts Claude Code, a project's test script can read it from there. When the checks runner sees such variables it prints a warning naming them (never their values). Set `SURROGENT_REQUIRE_CLEAN_PARENT_ENV=1` to make it refuse to run checks instead.
+
+Keep keys out of the environment:
+
+- **Claude Code login.** If you sign in with `/login` (a Claude subscription or a Console account), Claude Code already keeps the credential in the macOS Keychain. Just don't also export `ANTHROPIC_API_KEY`.
+- **Anthropic API key.** Store it in the Keychain and let Claude Code fetch it through the `apiKeyHelper` setting, a shell command whose output Claude Code uses as the API key:
+
+  ```
+  security add-generic-password -a "$USER" -s claude-code-api-key -w
+  ```
+
+  With `-w` last, `security` prompts for the key, so it never lands in your shell history. Then add this key to `~/.claude/settings.json`, keeping whatever else the file already holds:
+
+  ```json
+  "apiKeyHelper": "security find-generic-password -s claude-code-api-key -w"
+  ```
+
+  Remove `export ANTHROPIC_API_KEY=...` from your shell startup files (`~/.zshrc`, `~/.bash_profile`) and open a new terminal: `ANTHROPIC_API_KEY` takes precedence over `apiKeyHelper`, so it must be gone. Run `/status` in Claude Code to confirm which credential is in use. If macOS asks whether `security` may read the item, allow it.
+- **GitHub.** Use `gh auth login`, which keeps the token in the Keychain, and unset `GH_TOKEN` and `GITHUB_TOKEN`.
+- **Other tools.** Prefer each tool's own login or credential file (`~/.npmrc`, `~/.aws`, `~/.cargo/credentials.toml`); the checks sandbox blocks those files. Exported variables are the one place it cannot reach.
+
 ## Restore on a new laptop
 
 With a private overlay: clone your overlay repository and run its `install.sh`. An overlay's `install.sh` clones or updates this public repository, then runs `./install.sh --overlay <overlay>` from it:

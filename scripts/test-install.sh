@@ -128,6 +128,25 @@ run_install "$h"
 [ "$code" -eq 0 ] && ok "second install succeeds" || bad "second install (exit $code): $out"
 after=$(snapshot "$h")
 [ "$before" = "$after" ] && ok "second install changes nothing" || bad "second install changed: $(diff <(echo "$before") <(echo "$after") || true)"
+! grep -q "ANTHROPIC_API_KEY is set" <<< "$out" && ok "no API key notice without ANTHROPIC_API_KEY" || bad "unexpected notice: $out"
+
+# The one-time notice when ANTHROPIC_API_KEY is in the environment (a fake value).
+fakekey=fake-install-test-value-3c1d9
+run_with_key() {
+  set +e
+  out=$(env -i "${keep[@]}" HOME="$h" PATH="$toolpath" SURROGENT_SKIP_CLAUDE_CHECK=1 ANTHROPIC_API_KEY="$fakekey" \
+    bash "$installer" 2>&1)
+  code=$?
+  set -e
+}
+run_with_key
+[ "$code" -eq 0 ] && grep -q "ANTHROPIC_API_KEY is set" <<< "$out" && grep -q "apiKeyHelper" <<< "$out" \
+  && grep -q "security find-generic-password" <<< "$out" && ok "API key notice explains Keychain and apiKeyHelper" \
+  || bad "API key notice (exit $code): $out"
+! grep -qF "$fakekey" <<< "$out" && ok "API key notice never prints the key" || bad "notice printed the key"
+run_with_key
+[ "$code" -eq 0 ] && ! grep -q "ANTHROPIC_API_KEY is set" <<< "$out" && ok "API key notice is shown only once" \
+  || bad "notice repeated (exit $code): $out"
 
 # --- 3. install with an overlay ---
 h=$(newhome)

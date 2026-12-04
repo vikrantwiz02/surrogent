@@ -12,6 +12,9 @@
 #   ~/.surrogent/bin/surrogent-brain   wrapper for the brain command-line tool
 #   ~/.claude/skills/surrogent    -> <public>/skill/surrogent
 #
+# If ANTHROPIC_API_KEY is set, a notice explains once how to keep the key in the
+# macOS Keychain instead (~/.surrogent/.notice-api-key-env-shown records that it was shown).
+#
 # Without --overlay, an overlay already linked at ~/.surrogent/personal is kept.
 # Anything real (not a link) in the way is moved to <name>.bak-<timestamp>, never deleted.
 # SURROGENT_SKIP_CLAUDE_CHECK=1 skips the Claude Code check (for tests only).
@@ -127,3 +130,21 @@ echo "  skill:   $skills/surrogent"
 echo "  config:  $sur/config.yaml -> $(readlink "$sur/config.yaml")"
 echo "  overlay: ${overlay:-none}"
 echo "In Claude Code, run: /surrogent <your task>"
+
+# --- one-time notice: an API key in the environment can be read by project checks ---
+notice="$sur/.notice-api-key-env-shown"
+if [ -n "${ANTHROPIC_API_KEY:-}" ] && [ ! -e "$notice" ]; then
+  cat <<'EOF'
+
+Notice (shown once): ANTHROPIC_API_KEY is set in your environment.
+On macOS, any program running as you can read the environment of claude, including
+the project checks Surrogent runs, so the key is exposed to code from the
+repositories you work on. Keep it in the Keychain instead:
+  security add-generic-password -a "$USER" -s claude-code-api-key -w
+and add to ~/.claude/settings.json:
+  "apiKeyHelper": "security find-generic-password -s claude-code-api-key -w"
+Then remove the ANTHROPIC_API_KEY export from your shell startup files and open a
+new terminal. See "Keep your API key out of the environment" in README.md.
+EOF
+  : > "$notice"
+fi

@@ -12,9 +12,21 @@ scripts="$public/skill/surrogent/scripts"
 cli="$public/packages/brain/dist/cli.js"
 [ -f "$cli" ] || { echo "build the brain first: pnpm -r build" >&2; exit 2; }
 
+# Never let the tester's own credentials reach anything these tests start; every
+# credential value below is fake and set explicitly.
+unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN \
+  NPM_TOKEN NODE_AUTH_TOKEN AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN CARGO_REGISTRY_TOKEN \
+  TWINE_PASSWORD SSH_AUTH_SOCK SURROGENT_REQUIRE_CLEAN_PARENT_ENV
+
 tmp=$(mktemp -d)
-bgpids=()   # harmless processes the tests start (fake ssh-agents, a tail); killed on exit
-cleanup() { for p in ${bgpids[@]+"${bgpids[@]}"}; do kill "$p" 2>/dev/null; done; rm -rf "$tmp"; }
+bgpids=()   # harmless processes the tests start (fake ssh-agents, a node); killed on exit
+rmdirs=()   # folders made outside $tmp (short socket paths under /tmp); removed on exit
+cleanup() {
+  set +e   # a process already gone must not stop the rest of the cleanup
+  for p in ${bgpids[@]+"${bgpids[@]}"}; do kill "$p" 2>/dev/null; done
+  for d in ${rmdirs[@]+"${rmdirs[@]}"}; do rm -rf "$d"; done
+  rm -rf "$tmp"
+}
 trap cleanup EXIT
 tmp=$(cd "$tmp" && pwd -P)
 pass=0; failn=0
@@ -137,7 +149,7 @@ envout=$(
   export GH_TOKEN=secret-gh GITHUB_TOKEN=secret-gh SSH_AUTH_SOCK=/tmp/fake-agent.sock ANTHROPIC_API_KEY=secret-a \
     NPM_TOKEN=secret-n AWS_SECRET_ACCESS_KEY=secret-aws TWINE_PASSWORD=secret-t GIT_ASKPASS=/bin/echo FOO_KEEP=kept
   export SURROGENT_CHECKS_ENV="FOO_KEEP GH_TOKEN AWS_SECRET_ACCESS_KEY"
-  "$scripts/run-checks.sh" "$repo" bash "$tmp/envcheck.sh" 2>&1
+  "$scripts/run-checks.sh" "$repo" bash "$tmp/envcheck.sh" 2>/dev/null
 )
 tailtxt=$(field "$envout" j.logTail)
 for v in GH_TOKEN GITHUB_TOKEN SSH_AUTH_SOCK ANTHROPIC_API_KEY NPM_TOKEN AWS_SECRET_ACCESS_KEY TWINE_PASSWORD GIT_ASKPASS; do
@@ -150,11 +162,11 @@ checkhome=$(sed -n 's/^HOME=//p' <<< "$tailtxt")
 grep -qx "PROMPT=0" <<< "$tailtxt" && ok "run-checks: GIT_TERMINAL_PROMPT=0" || bad "prompt: $tailtxt"
 grep -qx "HELPER=\[\]" <<< "$tailtxt" && ok "run-checks: git credential helpers are off" || bad "helper: $tailtxt"
 grep -qx "NPMRC_BYTES=0" <<< "$tailtxt" && ok "run-checks: npm user config is an empty file" || bad "npmrc: $tailtxt"
-realout=$(SURROGENT_CHECKS_REAL_HOME=1 GH_TOKEN=secret-gh "$scripts/run-checks.sh" "$repo" bash "$tmp/envcheck.sh" 2>&1)
+realout=$(SURROGENT_CHECKS_REAL_HOME=1 GH_TOKEN=secret-gh "$scripts/run-checks.sh" "$repo" bash "$tmp/envcheck.sh" 2>/dev/null)
 realtail=$(field "$realout" j.logTail)
 grep -qx "HOME=$HOME" <<< "$realtail" && grep -qx "GH_TOKEN=unset" <<< "$realtail" \
   && ok "run-checks: SURROGENT_CHECKS_REAL_HOME=1 keeps HOME but still drops credentials" || bad "real home: $realtail"
-envout=$(GH_TOKEN=secret-gh SSH_AUTH_SOCK=/tmp/fake-agent.sock "$scripts/verify-clean.sh" "$repo" work bash "$tmp/envcheck.sh" 2>&1)
+envout=$(GH_TOKEN=secret-gh SSH_AUTH_SOCK=/tmp/fake-agent.sock "$scripts/verify-clean.sh" "$repo" work bash "$tmp/envcheck.sh" 2>/dev/null)
 tailtxt=$(field "$envout" j.logTail)
 grep -qx "GH_TOKEN=unset" <<< "$tailtxt" && grep -qx "SSH_AUTH_SOCK=unset" <<< "$tailtxt" \
   && ok "verify-clean: checks run without GH_TOKEN and SSH_AUTH_SOCK" || bad "verify-clean env: $tailtxt"
@@ -167,6 +179,43 @@ treetail=$(field "$treeout" j.logTail)
 if [ -n "$treetail" ] && ! grep -q 'fake-parent-value-1\|fake-anthropic-value-2\|SURRO_PARENT_ONLY' <<< "$treetail"; then
   ok "run-checks: processes under the checks never inherit the parent environment"
 else bad "env inheritance: $treetail"; fi
+
+# Credentials in the parent's environment. On macOS any same-user process can read
+# the environment of a non-Apple process such as node or claude (KERN_PROCARGS2), so
+# run-checks.sh warns, naming the variables and never their values, and refuses with
+# SURROGENT_REQUIRE_CLEAN_PARENT_ENV=1. Here a real node process holds FAKE values and
+# starts run-checks.sh as its child, as claude does.
+if [ "$(uname -s)" = Darwin ]; then
+  fake_a=fake-rc5-anthropic-value-7f3a9; fake_g=fake-rc5-gh-value-91c2e
+  cat > "$tmp/spawn.js" <<'JS'
+const r = require("child_process").spawnSync(process.argv[2], process.argv.slice(3), { stdio: "inherit" });
+process.exit(r.status === null ? 99 : r.status);
+JS
+  set +e
+  ANTHROPIC_API_KEY=$fake_a GH_TOKEN=$fake_g node "$tmp/spawn.js" "$scripts/run-checks.sh" "$repo" bash -c 'env; echo check-ran' \
+    > "$tmp/pe.out" 2> "$tmp/pe.err"; pecode=$?
+  SURROGENT_REQUIRE_CLEAN_PARENT_ENV=1 ANTHROPIC_API_KEY=$fake_a GH_TOKEN=$fake_g node "$tmp/spawn.js" \
+    "$scripts/run-checks.sh" "$repo" touch "$tmp/refused.marker" > "$tmp/pr.out" 2> "$tmp/pr.err"; prcode=$?
+  node "$tmp/spawn.js" "$scripts/run-checks.sh" "$repo" true > "$tmp/pc.out" 2> "$tmp/pc.err"
+  set -e
+  pjson=$(cat "$tmp/pe.out")
+  [ "$pecode" -eq 0 ] && [ "$(field "$pjson" 'j.logTail.includes("check-ran")')" = true ] \
+    && grep -q 'warning: credential variables' "$tmp/pe.err" && grep -q 'ANTHROPIC_API_KEY' "$tmp/pe.err" && grep -q 'GH_TOKEN' "$tmp/pe.err" \
+    && ok "parent env: a warning on stderr names ANTHROPIC_API_KEY and GH_TOKEN; the checks still run" \
+    || bad "parent env warning (exit $pecode): $(cat "$tmp/pe.err")"
+  ! grep -q 'credential variables' "$tmp/pe.out" && ok "parent env: the warning never goes to stdout" || bad "warning on stdout: $pjson"
+  if ! cat "$tmp/pe.out" "$tmp/pe.err" "$tmp/pr.out" "$tmp/pr.err" | grep -qF -e "$fake_a" -e "$fake_g"; then
+    ok "parent env: the fake values never appear in any output"
+  else bad "parent env: a fake value leaked into the output"; fi
+  [ "$prcode" -ne 0 ] && [ ! -e "$tmp/refused.marker" ] && [ "$(field "$(cat "$tmp/pr.out")" j.exitCode)" = 126 ] \
+    && grep -q 'refused' "$tmp/pr.err" && grep -q 'ANTHROPIC_API_KEY' "$tmp/pr.err" \
+    && ok "parent env: SURROGENT_REQUIRE_CLEAN_PARENT_ENV=1 refuses (exit $prcode) and runs nothing" \
+    || bad "parent env refusal (exit $prcode): $(cat "$tmp/pr.out" "$tmp/pr.err")"
+  ! grep -q 'credential variables' "$tmp/pc.err" && ok "parent env: no warning when no credential variable is set" \
+    || bad "parent env false warning: $(cat "$tmp/pc.err")"
+else
+  echo "NOTICE: not macOS; skipping the parent-environment warning tests."
+fi
 
 # Credential-path sandbox (macOS sandbox-exec). The "real home" is a temp folder with
 # fake credential files, so no real credential is ever read.
@@ -233,26 +282,68 @@ SH
   grep -qxF "$linkhome/notes.txt=read" <<< "$sbtail" && ok "sandbox: a normal file next to a symlinked .ssh stays readable" \
     || bad "symlink home normal file: $sbtail"
 
-  # Process inspection: a harmless process started here is visible to lsof outside the
-  # sandbox but not inside. ps is setuid, so the sandbox cannot run it at all.
-  tail -f /dev/null >/dev/null 2>&1 & other=$!; bgpids+=("$other")
+  # Process inspection: a harmless node process (not an Apple binary) started here is
+  # visible to lsof outside the sandbox but not inside. The test discriminates: a copy
+  # of run-checks.sh with only the process-info rule removed lets the same probe through.
+  node -e 'setInterval(() => {}, 1e6)' >/dev/null 2>&1 & other=$!; bgpids+=("$other")
   cat > "$tmp/procs.sh" <<'SH'
 #!/usr/bin/env bash
 if lsof -p "$1" >/dev/null 2>&1; then echo "lsof=read"; else echo "lsof=denied"; fi
-if ps -E -p "$1" -o command= >/dev/null 2>&1; then echo "ps=read"; else echo "ps=denied"; fi
 SH
+  mutant="$tmp/mutant/run-checks.sh"; mkdir -p "$tmp/mutant"
+  grep -v 'deny process-info' "$scripts/run-checks.sh" > "$mutant"; chmod +x "$mutant"
+  sleep 0.2 2>/dev/null || true
   if command -v lsof >/dev/null 2>&1 && lsof -p "$other" >/dev/null 2>&1; then
     set +e; prout=$("$scripts/run-checks.sh" "$repo" bash "$tmp/procs.sh" "$other" 2>/dev/null); set -e
-    prtail=$(field "$prout" j.logTail)
-    grep -qx "lsof=denied" <<< "$prtail" && ok "sandbox: another process's info (lsof -p) is denied" || bad "process info: $prtail"
-    grep -qx "ps=denied" <<< "$prtail" && ok "sandbox: ps -E on another process fails" || bad "ps -E: $prtail"
+    grep -qx "lsof=denied" <<< "$(field "$prout" j.logTail)" && ok "sandbox: another process's info (lsof -p) is denied" \
+      || bad "process info: $prout"
     set +e; prout=$(SURROGENT_CHECKS_NO_SANDBOX=1 "$scripts/run-checks.sh" "$repo" bash "$tmp/procs.sh" "$other" 2>/dev/null); set -e
     grep -qx "lsof=read" <<< "$(field "$prout" j.logTail)" && ok "sandbox: without the sandbox lsof -p works (control)" \
       || bad "process info control: $prout"
+    if ! cmp -s "$mutant" "$scripts/run-checks.sh"; then
+      set +e; prout=$("$mutant" "$repo" bash "$tmp/procs.sh" "$other" 2>/dev/null); set -e
+      grep -qx "lsof=read" <<< "$(field "$prout" j.logTail)" \
+        && ok "sandbox: with the process-info rule removed, the same probe succeeds (the test discriminates)" \
+        || bad "process info mutant: $prout"
+    else bad "process info mutant: no process-info rule found to remove"; fi
   else
     echo "NOTICE: lsof cannot inspect a test process here; skipping the process-info tests."
   fi
   { kill "$other"; wait "$other"; } 2>/dev/null || true
+
+  # Renaming a folder above a credential path cannot move it out from under its deny
+  # (mv ~/.docker ~/.d2). Paths are arguments, so the tripwire scan stays out of it.
+  renhome="$tmp/renhome"
+  mkdir -p "$renhome/.docker" "$renhome/.config/gh" "$renhome/Library/Application Support/com.github.GitHub" "$renhome/work"
+  echo fake > "$renhome/.docker/config.json"; echo fake > "$renhome/.config/gh/hosts.yml"
+  echo fake > "$renhome/Library/Application Support/com.github.GitHub/token"
+  cat > "$tmp/renames.sh" <<'SH'
+#!/usr/bin/env bash
+home=$1; shift
+for src in "$@"; do
+  if mv "$home/$src" "$home/$src.moved" 2>/dev/null; then echo "$src=moved"; else echo "$src=denied"; fi
+done
+# Ordinary work in the same home still works: create, write, rename, make a folder.
+if echo x > "$home/work/a.txt" && mv "$home/work/a.txt" "$home/work/b.txt" && mkdir "$home/work/sub" \
+  && echo y > "$home/.config/other.txt" && mv "$home/.config/other.txt" "$home/.config/other2.txt"; then
+  echo "normal=ok"; else echo "normal=failed"; fi
+SH
+  ancs=(.docker .config "Library/Application Support" Library)
+  set +e
+  rnout=$(SURROGENT_REAL_HOME="$renhome" "$scripts/run-checks.sh" "$repo" bash "$tmp/renames.sh" "$renhome" "${ancs[@]}" 2>/dev/null)
+  set -e
+  rntail=$(field "$rnout" j.logTail)
+  for a in "${ancs[@]}"; do
+    grep -qxF "$a=denied" <<< "$rntail" && ok "sandbox: renaming ~/$a (above a credential path) fails" || bad "rename $a: $rntail"
+  done
+  grep -qx "normal=ok" <<< "$rntail" && ok "sandbox: creating and renaming ordinary files in the home still works" \
+    || bad "rename normal work: $rntail"
+  [ -f "$renhome/.docker/config.json" ] && ok "sandbox: the credential is still at its protected path" || bad "rename: credential moved"
+  set +e
+  rnout=$(SURROGENT_REAL_HOME="$renhome" "$scripts/run-checks.sh" "$repo" bash "$tmp/renames.sh" "$tmp" renhome 2>/dev/null)
+  set -e
+  grep -qx "renhome=denied" <<< "$(field "$rnout" j.logTail)" && ok "sandbox: renaming the protected home itself fails" \
+    || bad "rename home: $rnout"
 
   # SSH agent: fake agents with no keys, started here (never the owner's). One socket is
   # the parent's SSH_AUTH_SOCK, the other sits in a launchd-style folder.
@@ -277,6 +368,35 @@ SH
     [ "$(sed -n 2p <<< "$agtail")" = "agent=2" ] && ok "sandbox: launchd agent socket folders cannot be reached" || bad "launchd socket: $agtail"
     kill "$a1" "$a2" 2>/dev/null || true
     rm -rf "$agentdir" "$launchdir"
+
+    # App and gpg agent sockets: fake agents (no keys) under a fake home in /tmp (unix
+    # socket paths are limited to 104 bytes). ~/.1password/agent.sock is a symlink to
+    # the Group Containers socket, as 1Password sets it up. A socket elsewhere in the
+    # same home stays reachable. The link points at a second Group Containers agent, so
+    # the direct Group Containers check is not covered by the link's resolved target.
+    sockhome=$(mktemp -d /tmp/surrogent-sock.XXXXXX); rmdirs+=("$sockhome")
+    gcs="$sockhome/Library/Group Containers/T.test/t/agent.sock"; cos="$sockhome/Library/Containers/c.test/Data/socket.ssh"
+    gps="$sockhome/.gnupg/S.gpg-agent.ssh"; ops="$sockhome/.1password/agent.sock"; plain="$sockhome/other/agent.sock"
+    opt="$sockhome/Library/Group Containers/O.test/t/agent.sock"
+    mkdir -p "$(dirname "$gcs")" "$(dirname "$cos")" "$(dirname "$gps")" "$(dirname "$ops")" "$(dirname "$plain")" "$(dirname "$opt")"
+    for s in "$gcs" "$cos" "$gps" "$plain" "$opt"; do
+      ssh-agent -a "$s" -s > "$tmp/agentx.env"; bgpids+=("$(sed -n 's/^SSH_AGENT_PID=\([0-9]*\).*/\1/p' "$tmp/agentx.env")")
+    done
+    ln -s "$opt" "$ops"
+    set +e
+    ctl=""; for s in "$gcs" "$cos" "$gps" "$ops" "$plain"; do SSH_AUTH_SOCK=$s ssh-add -l >/dev/null 2>&1; ctl+="$?"; done
+    skout=$(SURROGENT_REAL_HOME="$sockhome" "$scripts/run-checks.sh" "$repo" bash "$tmp/agent.sh" "$gcs" "$cos" "$gps" "$ops" "$plain" 2>/dev/null)
+    set -e
+    sktail=$(field "$skout" j.logTail)
+    [ "$ctl" = 11111 ] && ok "sandbox: the fake app and gpg agents answer outside the sandbox (control)" || bad "socket control: $ctl"
+    n=0
+    for label in "Library/Group Containers" "Library/Containers" ".gnupg" ".1password (symlink)"; do
+      n=$((n + 1))
+      [ "$(sed -n "${n}p" <<< "$sktail")" = "agent=2" ] && ok "sandbox: an agent socket under ~/$label cannot be reached" \
+        || bad "socket $label: $sktail"
+    done
+    [ "$(sed -n 5p <<< "$sktail")" = "agent=1" ] && ok "sandbox: a socket elsewhere in the home is still reachable" \
+      || bad "plain socket: $sktail"
   else
     echo "NOTICE: no ssh-agent; skipping the SSH agent socket tests."
   fi
