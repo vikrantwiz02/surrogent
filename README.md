@@ -28,9 +28,61 @@ The overlay needs a `config.yaml` (copy `config/config.yaml` and add `~/.surroge
 
 Then, in Claude Code inside a repository, run `/surrogent <your task>`. Each run keeps its files in `~/.surrogent/runs/`.
 
+## Unattended runs
+
+Out of the box, Claude Code asks before most of what a run does, so a run started and left alone stops at the first question. Three things ask:
+
+- **Claude Code's permission prompts.** The skill runs many Bash commands (the brain tool, its scripts, git), dispatches subagents, and writes files in the run folder `~/.surrogent/runs/<run>/`. Its git worktree, where all code changes happen, is inside that folder at `~/.surrogent/runs/<run>/worktree`. Both are outside your project folder, so even edits there ask, and in `claude -p` every prompt is refused.
+- **The checks approval.** Once per workspace, the skill shows you `checks.sh`, the project's build and test commands as one script, and asks before running it.
+- **Questions the skill itself asks.** A task too unclear to write acceptance criteria for (one question at the start), an AI-attribution finding when `attribution` is `ask`, and every outward action at the end.
+
+For a run you leave alone, put these settings in a file of their own, for example `~/.surrogent/unattended-settings.json`, so they apply only to sessions you start with it. Replace `/Users/you` with your home folder: write the absolute path, because Claude Code may not expand `~` in `additionalDirectories`.
+
+```json
+{
+  "permissions": {
+    "additionalDirectories": ["/Users/you/.surrogent/runs"],
+    "allow": [
+      "Bash",
+      "Read",
+      "Edit(~/.surrogent/runs/**)",
+      "Edit(~/.surrogent/lessons/**)",
+      "Agent",
+      "Skill"
+    ],
+    "ask": [
+      "Bash(git push *)",
+      "Bash(gh pr create *)",
+      "Bash(gh pr comment *)",
+      "Bash(gh pr review *)",
+      "Bash(gh issue *)",
+      "Bash(gh api *)",
+      "Bash(gh release *)"
+    ]
+  }
+}
+```
+
+Then start the session with it, and set `SURROGENT_CHECKS_APPROVED=1` to skip the checks approval:
+
+```
+mkdir -p ~/.surrogent/runs
+SURROGENT_CHECKS_APPROVED=1 claude --settings ~/.surrogent/unattended-settings.json --add-dir ~/.surrogent/runs
+```
+
+and run `/surrogent <your task>` in it. Or run it headless, `claude -p "Use the surrogent skill to <your task>"` with the same variable and flags; the run then ends at the first question it would have asked you.
+
+What these settings mean, so you can decide:
+
+- `"Bash"` allows every shell command the agent writes, without asking. Rules for single commands do not work here, because the skill's commands start with variables and quoted paths that Claude Code cannot match against a prefix. Those commands run as you, with your environment, your files and the network. Only the project's own checks and test commands go through the checks sandbox (see "Security limits"); git, file reads and anything else the agent runs do not.
+- `"Read"` allows reading any file without asking; with `"Bash"` allowed, `cat` could do that anyway. `Edit(...)` rules, which also cover the Write tool, allow changes only in the run folders and the lessons folder.
+- The `ask` rules make Claude Code ask before common outward commands even though Bash is allowed. Claude Code matches each rule as a command prefix with `*` as a wildcard (the syntax `claude --help` shows, `Bash(git *)`), so a differently spelled command, such as `git -C <dir> push`, may not match. They are a second net, not the guarantee.
+- `SURROGENT_CHECKS_APPROVED=1` means: run each workspace's `checks.sh` without showing it to you first. It covers only those local commands, and the run's `summary.md` says it was used. Every outward action (push, pull request, comment, issue, release) still waits for your explicit yes to that exact item, whatever you set: an unattended run ends with its proposals written to files in the run folder.
+- If you set `SURROGENT_RUN_DIR` to put a run somewhere else, add that folder instead of `~/.surrogent/runs`.
+
 ## Keep your API key out of the environment
 
-Surrogent runs each project's own checks (build, lint, tests), which means running code from someone else's repository. It removes credentials from the checks' environment and sandboxes the usual login files, agent sockets and keychain. One thing no macOS sandbox rule can block: a program running as you can read the environment of your other programs that are not part of macOS itself, `claude` included. If `ANTHROPIC_API_KEY`, `GH_TOKEN`, `NPM_TOKEN`, `AWS_SECRET_ACCESS_KEY` or a similar variable is exported in the shell that starts Claude Code, a project's test script can read it from there. When the checks runner sees such variables it prints a warning naming them (never their values). Set `SURROGENT_REQUIRE_CLEAN_PARENT_ENV=1` to make it refuse to run checks instead.
+Surrogent runs each project's own checks (build, lint, tests), which means running code from someone else's repository. It removes credentials from the checks' environment and sandboxes the usual login files, agent sockets and keychain (with the limits listed under "Security limits" below). One thing no macOS sandbox rule can block: a program running as you can read the environment of your other programs that are not part of macOS itself, `claude` included. If `ANTHROPIC_API_KEY`, `GH_TOKEN`, `NPM_TOKEN`, `AWS_SECRET_ACCESS_KEY` or a similar variable is exported in the shell that starts Claude Code, a project's test script can read it from there. When the checks runner sees such variables it prints a warning naming them (never their values). Set `SURROGENT_REQUIRE_CLEAN_PARENT_ENV=1` to make it refuse to run checks instead.
 
 Keep keys out of the environment:
 
@@ -50,6 +102,23 @@ Keep keys out of the environment:
   Remove `export ANTHROPIC_API_KEY=...` from your shell startup files (`~/.zshrc`, `~/.bash_profile`) and open a new terminal: `ANTHROPIC_API_KEY` takes precedence over `apiKeyHelper`, so it must be gone. Run `/status` in Claude Code to confirm which credential is in use. If macOS asks whether `security` may read the item, allow it.
 - **GitHub.** Use `gh auth login`, which keeps the token in the Keychain, and unset `GH_TOKEN` and `GITHUB_TOKEN`.
 - **Other tools.** Prefer each tool's own login or credential file (`~/.npmrc`, `~/.aws`, `~/.cargo/credentials.toml`); the checks sandbox blocks those files. Exported variables are the one place it cannot reach.
+
+## Security limits
+
+Read this before you run Surrogent on a repository you do not trust. Stage 0 keeps checks from reaching your credentials by accident and blocks the common ways in. It is not a full sandbox.
+
+- **The network is not sandboxed.** Checks, the agent and the backtest can all reach the internet. A check can send anything it can read to any server.
+- **The checks sandbox is a denylist, and only on macOS is it tested.** On macOS, `sandbox-exec` blocks a fixed list of credential files and folders (`~/.ssh`, `~/.aws`, `~/.config/gh`, `~/.npmrc`, `~/.netrc`, the keychain and similar), agent sockets (SSH, gpg, 1Password, Secretive), and inspecting other processes. Any login file not on that list is readable. The temp HOME the checks get is not a boundary: a check can still open your real home by its absolute path. On Linux the sandbox uses `bwrap` if it is installed; that path is partial (the per-user runtime folder is masked by a list too, and some sockets stay reachable) and has not been tested. Without `bwrap` there is no sandbox on Linux, only a warning.
+- **Other programs' environments are readable on macOS.** A program running as you can read the full environment and command line of your other programs that are not part of macOS, `claude` included. So a key exported in the shell that starts Claude Code is readable by a project's tests, sandbox or not. Keep keys in the Keychain and give Claude Code its key through `apiKeyHelper` ("Keep your API key out of the environment" above). Never pass a secret as a command-line argument.
+- **Checks cannot use Docker.** Docker-type daemon sockets (`~/.docker/run`, `~/.colima`, `~/.orbstack`, `~/.rd`, `/var/run/docker.sock`, and app sockets under `~/Library/Containers`) are denied by default, because a container could mount your home and read everything. A project whose tests need Docker runs without those tests. Other daemon sockets, such as a Podman machine socket, are not covered, and on Linux the Docker socket is not blocked.
+- **Only project commands are sandboxed.** The skill sends every run of the project's checks and test commands through the sandbox. Everything else the agent does, such as git, reading and editing files, and any command it decides to run, runs as you under Claude Code's permission settings. A check can also write into the repository's `.git` folder (for example a git hook) that later runs, unsandboxed, when the agent commits.
+- **The backtest's `claude` is not sandboxed and needs `ANTHROPIC_API_KEY` in its own environment.** It runs in a throwaway HOME with no credentials, MCP servers or `gh` login, but it can read any file you can by absolute path, and a Claude subscription login alone cannot run it. Supply the key from the Keychain for that one command, so it is never exported in your login shell:
+
+  ```
+  ANTHROPIC_API_KEY=$(security find-generic-password -s claude-code-api-key -w) surrogent-backtest run --tasks <dir>
+  ```
+
+  While that command runs, the key is in the environment of the backtest and of every `claude` it starts, where the checks of the replayed repositories can read it (see above). Use a separate API key with a spending limit for backtests, and replay only repositories you are willing to run.
 
 ## Restore on a new laptop
 
