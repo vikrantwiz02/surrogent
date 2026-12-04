@@ -12,9 +12,11 @@ const SECRET_PATTERNS: RegExp[] = [
 ];
 
 const AI_WORDS = '(?:claude|anthropic|copilot|chatgpt|openai|gpt|gemini|cursor|codeium|devin|ai)';
+const VERBS = '(?:generated|created|written|made|built|authored|assisted|produced|drafted)';
 const ATTRIBUTION_PATTERNS: RegExp[] = [
   new RegExp(`co-authored-by:[^\\n]*\\b${AI_WORDS}\\b`, 'i'),
-  new RegExp(`generated (?:with|by)\\b[^\\n]*\\b${AI_WORDS}\\b`, 'i'),
+  new RegExp(`\\b${VERBS} (?:with|by|using)\\b[^\\n]*\\b${AI_WORDS}\\b`, 'i'),
+  new RegExp(`\\bwith the help of ${AI_WORDS}\\b`, 'i'),
   /🤖\s*generated/i,
 ];
 
@@ -41,10 +43,28 @@ export function checkText(text: string): Finding[] {
   return scan(text.split('\n').map((t, i) => ({ text: t, line: i + 1 })), true);
 }
 
-/** Diffs: secrets on added lines only. */
+/**
+ * Diffs: secrets on added lines only. A "+++ " line is a file header only when it follows a
+ * "--- " line outside a hunk; inside a hunk (tracked via @@ line counts) every "+" line is content.
+ */
 export function checkDiff(diff: string): Finding[] {
-  const added = diff.split('\n')
-    .map((t, i) => ({ text: t, line: i + 1 }))
-    .filter(({ text }) => text.startsWith('+') && !text.startsWith('+++'));
+  const added: { text: string; line: number }[] = [];
+  const lines = diff.split('\n');
+  let oldLeft = 0;
+  let newLeft = 0;
+  lines.forEach((text, i) => {
+    const line = i + 1;
+    if (oldLeft > 0 || newLeft > 0) {
+      if (text.startsWith('+')) { newLeft--; added.push({ text, line }); }
+      else if (text.startsWith('-')) oldLeft--;
+      else if (text.startsWith(' ') || text === '') { oldLeft--; newLeft--; }
+      return;
+    }
+    const h = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(text);
+    if (h) { oldLeft = h[1] === undefined ? 1 : Number(h[1]); newLeft = h[2] === undefined ? 1 : Number(h[2]); return; }
+    if (!text.startsWith('+')) return;
+    if (text.startsWith('+++') && (lines[i - 1] ?? '').startsWith('--- ')) return;
+    added.push({ text, line });
+  });
   return scan(added, false);
 }
