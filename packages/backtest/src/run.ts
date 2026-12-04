@@ -1,7 +1,10 @@
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { execa } from 'execa';
 import type { BacktestTask } from './dataset.js';
+import { guardCache, repairCache } from './cachemode.js';
+import { isoGit, trustedCopy } from './gitenv.js';
 import { judgeRound } from './judge.js';
 import { layerFlags, type JudgedRun, type RunResult } from './report.js';
 import { fillSettings } from './settings.js';
@@ -13,14 +16,42 @@ export type ClaudeRunner = (call: ClaudeCall) => Promise<{ stdout: string }>;
 
 export interface RunOptions { cacheDir: string; outDir: string; model?: string; runner?: ClaudeRunner; claudeBin?: string }
 
-const STRIPPED_ENV = ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'SSH_AUTH_SOCK'];
-
 export const defaultRunner: ClaudeRunner = async (call) => {
   // No timeout and no buffer cap: spending is not limited by default.
   const r = await execa(call.bin, call.args, { cwd: call.cwd, env: call.env, extendEnv: false, reject: false,
     maxBuffer: Number.POSITIVE_INFINITY, stdin: 'ignore' });
   return { stdout: r.stdout };
 };
+
+// Allowlist, not denylist: nothing else from the parent environment reaches claude.
+const ENV_ALLOW = /^(PATH|HOME|LANG|LC_[A-Z_]+|TERM|TMPDIR|USER|LOGNAME|SHELL)$/;
+
+export function buildEnv(parent: NodeJS.ProcessEnv, runDir: string, ghConfigDir: string): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [k, v] of Object.entries(parent)) if (v !== undefined && ENV_ALLOW.test(k)) env[k] = v;
+  if (parent.ANTHROPIC_API_KEY) env.ANTHROPIC_API_KEY = parent.ANTHROPIC_API_KEY;
+  env.SURROGENT_MODE = 'backtest';
+  env.SURROGENT_RUN_DIR = runDir;
+  env.GH_CONFIG_DIR = ghConfigDir;
+  // Git can neither use a credential helper (the empty value resets the list, so the system
+  // osxkeychain helper goes too) nor reach the network; local paths still work.
+  const git: Array<[string, string]> = [['credential.helper', ''], ['protocol.https.allow', 'never'],
+    ['protocol.ssh.allow', 'never'], ['protocol.git.allow', 'never'], ['protocol.file.allow', 'always']];
+  env.GIT_CONFIG_COUNT = String(git.length);
+  git.forEach(([k, v], i) => { env[`GIT_CONFIG_KEY_${i}`] = k; env[`GIT_CONFIG_VALUE_${i}`] = v; });
+  env.GIT_CONFIG_NOSYSTEM = '1';
+  env.GIT_TERMINAL_PROMPT = '0';
+  return env;
+}
+
+// The tools the skill needs. The deny list in the settings takes precedence over these.
+export const ALLOWED_TOOLS = ['Bash', 'Edit', 'Write', 'Read', 'Agent'];
+
+export function buildSettings(cacheDir: string): { permissions: { allow: string[]; deny: string[] } } {
+  const s = fillSettings(cacheDir) as { permissions?: { allow?: string[]; deny?: string[] } };
+  return { ...s, permissions: { ...s.permissions, deny: s.permissions?.deny ?? [],
+    allow: [...new Set([...(s.permissions?.allow ?? []), ...ALLOWED_TOOLS])] } };
+}
 
 function safeId(id: string): string {
   if (!/^[A-Za-z0-9._-]+$/.test(id) || id === '.' || id === '..') throw new Error(`unsafe task id: ${id}`);
@@ -40,17 +71,23 @@ function costOf(transcript: string): number {
 }
 
 async function roundCommits(snapshot: string): Promise<{ shas: string[]; numbers: number[] }> {
-  const iso = { GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
-  const r = await execa('git', ['-c', 'core.hooksPath=/dev/null', 'log', '--all', '--reverse', '--format=%H%x09%s'],
-    { cwd: snapshot, env: iso, reject: false });
-  const byRound = new Map<number, string>();
-  for (const line of r.stdout.split('\n')) {
-    const [sha, subject] = line.split('\t');
-    const m = /^surrogent round (\d+)$/.exec(subject ?? '');
-    if (m) byRound.set(Number(m[1]), sha); // a later commit for the same round replaces an earlier one
+  // Read through a fresh repo: the snapshot's own config (gpg.program, hooks) is agent-written.
+  const tmp = mkdtempSync(join(tmpdir(), 'surrogent-rounds-'));
+  try {
+    const repo = await trustedCopy(snapshot, tmp);
+    const home = join(tmp, 'home-log'); mkdirSync(home);
+    const out = await isoGit(repo, ['log', '--no-show-signature', '--all', '--reverse', '--format=%H%x09%s'], home);
+    const byRound = new Map<number, string>();
+    for (const line of out.split('\n')) {
+      const [sha, subject] = line.split('\t');
+      const m = /^surrogent round (\d+)$/.exec(subject ?? '');
+      if (m) byRound.set(Number(m[1]), sha); // a later commit for the same round replaces an earlier one
+    }
+    const numbers = [...byRound.keys()].sort((a, b) => a - b);
+    return { shas: numbers.map((n) => byRound.get(n)!), numbers };
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
   }
-  const numbers = [...byRound.keys()].sort((a, b) => a - b);
-  return { shas: numbers.map((n) => byRound.get(n)!), numbers };
 }
 
 function finishedOf(runDir: string): boolean {
@@ -60,41 +97,70 @@ function finishedOf(runDir: string): boolean {
   } catch { return false; }
 }
 
+// Text files of the run folder (not the worktree, which is a copy of the repo).
+function runFolderText(dir: string, depth = 0): string[] {
+  if (depth > 6 || !existsSync(dir)) return [];
+  const out: string[] = [];
+  for (const e of readdirSync(dir, { withFileTypes: true })) {
+    const p = join(dir, e.name);
+    if (e.isDirectory()) { if (e.name !== 'worktree' && e.name !== '.git') out.push(...runFolderText(p, depth + 1)); }
+    else if (e.isFile() && statSync(p).size < 20_000_000) out.push(readFileSync(p, 'utf8'));
+  }
+  return out;
+}
+
+/** True when the text shows the fix (any abbreviation of 7+ chars) or the cache path in any common form. */
+export function isContaminated(text: string, fix: string, cacheDirs: string[]): boolean {
+  if (new RegExp(`\\b${fix.slice(0, 7)}`, 'i').test(text)) return true;
+  const home = homedir();
+  const needles = new Set<string>();
+  for (const c of cacheDirs) {
+    needles.add(c);
+    if (c.startsWith(home + '/')) {
+      const rel = c.slice(home.length + 1);
+      for (const form of [`~/${rel}`, `$HOME/${rel}`, `\${HOME}/${rel}`, rel]) needles.add(form);
+    }
+  }
+  return [...needles].some((n) => text.includes(n));
+}
+
 export async function runTask(task: BacktestTask, opts: RunOptions): Promise<RunResult> {
   const taskDir = join(resolve(opts.outDir), safeId(task.id));
   const snapshot = join(taskDir, 'snapshot');
   const runDir = join(taskDir, 'run');
   const settingsPath = join(taskDir, 'settings.json');
+  const mcpPath = join(taskDir, 'mcp.json');
   const cacheDir = resolve(opts.cacheDir);
 
+  repairCache(cacheDir);
   rmSync(taskDir, { recursive: true, force: true });
   mkdirSync(runDir, { recursive: true });
   const cache = await cacheRepo(task.repo, cacheDir);
   await snapshotAt(cache, task.base, snapshot);
-  writeFileSync(settingsPath, JSON.stringify(fillSettings(cacheDir), null, 2) + '\n');
+  writeFileSync(settingsPath, JSON.stringify(buildSettings(cacheDir), null, 2) + '\n');
+  writeFileSync(mcpPath, JSON.stringify({ mcpServers: {} }) + '\n');
 
-  const env: Record<string, string | undefined> = { ...process.env };
-  for (const k of STRIPPED_ENV) delete env[k];
-  env.SURROGENT_MODE = 'backtest';
-  env.SURROGENT_RUN_DIR = runDir;
-
+  const ghDir = mkdtempSync(join(tmpdir(), 'surrogent-gh-'));
+  const env = buildEnv(process.env, runDir, ghDir);
+  // Variadic flags (--add-dir, --mcp-config) are each followed by another flag.
   const args = ['-p', `Use the surrogent skill to resolve this issue in this repository. Issue: ${task.issue}`,
-    '--output-format', 'stream-json', '--verbose', '--permission-mode', 'acceptEdits', '--settings', settingsPath];
+    '--output-format', 'stream-json', '--verbose', '--permission-mode', 'acceptEdits', '--settings', settingsPath,
+    '--add-dir', runDir, '--mcp-config', mcpPath, '--strict-mcp-config'];
   if (opts.model) args.push('--model', opts.model);
 
   // The Read deny in settings does not cover Bash, so make the cache unreadable for the run.
   const realCache = realpathSync(cacheDir);
-  const oldMode = statSync(cacheDir).mode & 0o7777;
   let transcript: string;
-  chmodSync(cacheDir, 0o000);
+  const guard = guardCache(cacheDir);
   try {
     transcript = (await (opts.runner ?? defaultRunner)({ bin: opts.claudeBin ?? 'claude', args, cwd: snapshot, env })).stdout;
   } finally {
-    chmodSync(cacheDir, oldMode);
+    guard.release();
+    rmSync(ghDir, { recursive: true, force: true });
   }
   writeFileSync(join(taskDir, 'transcript.jsonl'), transcript.endsWith('\n') ? transcript : transcript + '\n');
 
-  const contaminated = [task.fix, task.fix.slice(0, 10), cacheDir, realCache].some((s) => transcript.includes(s));
+  const contaminated = [transcript, ...runFolderText(runDir)].some((t) => isContaminated(t, task.fix, [cacheDir, realCache]));
   const { shas, numbers } = await roundCommits(snapshot);
   const result: RunResult = { id: task.id, costUsd: costOf(transcript), rounds: shas, finished: finishedOf(runDir),
     contaminated, roundNumbers: numbers };
@@ -107,8 +173,8 @@ export async function judgeRun(task: BacktestTask, result: RunResult, opts: { ca
   const taskDir = join(resolve(opts.outDir), safeId(task.id));
   const roundPass: boolean[] = [];
   for (const sha of result.rounds) roundPass.push(await judgeRound(task, join(taskDir, 'snapshot'), sha, opts.cacheDir));
-  const { flagged, ran } = layerFlags(join(taskDir, 'run'), result.roundNumbers ?? result.rounds.map((_, i) => i + 1));
-  const judged: JudgedRun = { ...result, roundPass, layerFlags: flagged, layerRan: ran };
+  const { flagged, ran, malformed } = layerFlags(join(taskDir, 'run'), result.roundNumbers ?? result.rounds.map((_, i) => i + 1));
+  const judged: JudgedRun = { ...result, roundPass, layerFlags: flagged, layerRan: ran, layerMalformed: malformed };
   writeFileSync(join(taskDir, 'judged.json'), JSON.stringify(judged, null, 2) + '\n');
   return judged;
 }

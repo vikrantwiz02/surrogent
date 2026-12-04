@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -90,5 +90,26 @@ describe('layerFlags', () => {
     tmp = mkdtempSync(join(tmpdir(), 'bt-flags-'));
     writeRun(tmp, { 1: { score: { ...scoreTen, gatesPassed: false } } }, ['stop']);
     expect(layerFlags(tmp, [1]).flagged.grader).toEqual([true]);
+  });
+
+  it('a malformed file counts as ran and missed, is counted and warned about', () => {
+    tmp = mkdtempSync(join(tmpdir(), 'bt-flags-'));
+    writeRun(tmp, { 1: { score: scoreLow } }, ['continue']);
+    writeFileSync(join(tmp, 'rounds', '1', 'reviewer2.json'), '{not json');
+    mkdirSync(join(tmp, 'rounds', '1'), { recursive: true });
+    writeFileSync(join(tmp, 'rounds', '1', 'verify.json'), JSON.stringify({ nope: 1 }));
+    const warnings: string[] = [];
+    const { flagged, ran, malformed } = layerFlags(tmp, [1], (w) => warnings.push(w));
+    expect(ran.reviewer2).toEqual([true]);
+    expect(flagged.reviewer2).toEqual([false]);
+    expect(malformed.reviewer2).toEqual([true]);
+    expect(malformed.verify).toEqual([true]);
+    expect(malformed.grader).toEqual([false]);
+    expect(ran['final-checks']).toEqual([false]);
+    expect(warnings).toHaveLength(2);
+    const r = buildReport([run({ roundPass: [false], layerFlags: flagged, layerRan: ran, layerMalformed: malformed })]);
+    expect(stat(r, 'reviewer2')).toMatchObject({ defectiveSeen: 1, caught: 0 });
+    expect(r.malformedFiles).toMatchObject({ reviewer2: 1, verify: 1, grader: 0 });
+    expect(renderMarkdown(r)).toContain('malformed files');
   });
 });

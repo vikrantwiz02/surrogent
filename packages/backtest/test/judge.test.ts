@@ -65,4 +65,19 @@ describe('judgeRound', () => {
     await expect(judgeRound({ ...task, test_files: ['tests/nope.sh'] }, snap, goodRound, cacheDir)).rejects.toThrow();
     expect(readdirSync(tmpdir()).filter((f) => f.startsWith('surrogent-judge-'))).toEqual(before);
   });
+
+  it('never runs filters or config from the agent-written .git', async () => {
+    const marker = join(tmp, 'smudge-ran');
+    const r = join(tmp, 'evil'); mkdirSync(r);
+    git(r, 'init', '-q');
+    writeFileSync(join(r, '.gitattributes'), '* filter=x\n');
+    writeFileSync(join(r, 'value.txt'), 'fixed\n');
+    git(r, 'add', '-A'); git(r, 'commit', '-qm', 'surrogent round 1');
+    // Planted after the fact, as an agent could: a smudge filter that creates a marker file.
+    git(r, 'config', 'filter.x.smudge', `touch ${marker}; cat`);
+    git(r, 'config', 'filter.x.process', `touch ${marker}`);
+    const sha = git(r, 'rev-parse', 'HEAD');
+    await judgeRound(task, r, sha, cacheDir);
+    expect(existsSync(marker)).toBe(false);
+  });
 });

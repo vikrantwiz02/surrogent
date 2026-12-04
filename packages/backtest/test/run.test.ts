@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { BacktestTask } from '../src/dataset.js';
-import { runBacktest, runTask, type ClaudeRunner } from '../src/run.js';
+import { guardCache } from '../src/cachemode.js';
+import { buildEnv, buildSettings, runBacktest, runTask, type ClaudeRunner } from '../src/run.js';
 import { checksOk, scoreTen, writeRun } from './helpers.js';
 
 const git = (cwd: string, ...a: string[]) => execFileSync('git', ['-C', cwd, '-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', ...a], { encoding: 'utf8' }).trim();
@@ -84,6 +85,93 @@ describe('runTask', () => {
     const boom: ClaudeRunner = async () => { throw new Error('claude exploded'); };
     await expect(runTask(task, { cacheDir, outDir: join(tmp, 'outp2'), runner: boom })).rejects.toThrow('claude exploded');
     expect(mode(cacheDir)).toBe(0o750);
+  });
+});
+
+describe('claude invocation hardening', () => {
+  it('builds the env from an allowlist: no extra variables', () => {
+    const parent = { PATH: '/bin', HOME: '/h', LANG: 'C', LC_ALL: 'C', TERM: 'x', TMPDIR: '/t', USER: 'u', LOGNAME: 'u', SHELL: '/bin/sh',
+      ANTHROPIC_API_KEY: 'k', GH_TOKEN: 'a', GITHUB_TOKEN: 'b', AWS_SECRET_ACCESS_KEY: 'c', NPM_TOKEN: 'd', SSH_AUTH_SOCK: '/s', EDITOR: 'vi' };
+    const env = buildEnv(parent, '/run', '/gh');
+    expect(Object.keys(env).sort()).toEqual(['ANTHROPIC_API_KEY', 'GH_CONFIG_DIR', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0', 'GIT_CONFIG_KEY_1',
+      'GIT_CONFIG_KEY_2', 'GIT_CONFIG_KEY_3', 'GIT_CONFIG_KEY_4', 'GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_VALUE_0', 'GIT_CONFIG_VALUE_1',
+      'GIT_CONFIG_VALUE_2', 'GIT_CONFIG_VALUE_3', 'GIT_CONFIG_VALUE_4', 'GIT_TERMINAL_PROMPT', 'HOME', 'LANG', 'LC_ALL', 'LOGNAME', 'PATH',
+      'SHELL', 'SURROGENT_MODE', 'SURROGENT_RUN_DIR', 'TERM', 'TMPDIR', 'USER']);
+    expect(env).toMatchObject({ GH_CONFIG_DIR: '/gh', SURROGENT_RUN_DIR: '/run', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_KEY_0: 'credential.helper', GIT_CONFIG_VALUE_0: '' });
+    expect(buildEnv({ PATH: '/bin' }, '/r', '/g').ANTHROPIC_API_KEY).toBeUndefined();
+  });
+
+  it('passes strict empty MCP, add-dir and allow rules', async () => {
+    const outDir = join(tmp, 'outh'); const seen: { call?: Parameters<ClaudeRunner>[0] } = {};
+    await runTask(task, { cacheDir: join(tmp, 'cache'), outDir, runner: stub('', seen) });
+    const a = seen.call!.args;
+    expect(a).toContain('--strict-mcp-config');
+    expect(JSON.parse(readFileSync(a[a.indexOf('--mcp-config') + 1], 'utf8'))).toEqual({ mcpServers: {} });
+    expect(a[a.indexOf('--add-dir') + 1]).toBe(join(outDir, 'r1', 'run'));
+    expect(a[a.indexOf('--permission-mode') + 1]).toBe('acceptEdits');
+    const s = JSON.parse(readFileSync(join(outDir, 'r1', 'settings.json'), 'utf8')).permissions;
+    expect(s.allow).toEqual(expect.arrayContaining(['Bash', 'Edit', 'Write', 'Read', 'Agent']));
+    expect(s.deny).toContain('Bash(git push:*)');
+    expect(buildSettings(join(tmp, 'cache')).permissions.deny).toEqual(s.deny);
+  });
+});
+
+describe('contamination forms', () => {
+  const cacheDir = () => join(tmp, 'cache');
+  const dirty = async (extra: string, id: string) => (await runTask(task, { cacheDir: cacheDir(), outDir: join(tmp, id), runner: stub(extra) })).contaminated;
+  it('7-char and 8-char abbreviations of the fix', async () => {
+    expect(await dirty(JSON.stringify({ t: `commit ${task.fix.slice(0, 7)} fixes it` }), 'cf7')).toBe(true);
+    expect(await dirty(JSON.stringify({ t: `git show ${task.fix.slice(0, 8)}` }), 'cf8')).toBe(true);
+    expect(await dirty(JSON.stringify({ t: 'nothing here' }), 'cf0')).toBe(false);
+  });
+  it('cache path in ~ and $HOME forms', async () => {
+    const { homedir } = await import('node:os');
+    const home = join(homedir(), 'zz-test-cache-never-created');
+    const { isContaminated } = await import('../src/run.js');
+    expect(isContaminated('cd ~/zz-test-cache-never-created/x', task.fix, [home])).toBe(true);
+    expect(isContaminated('ls $HOME/zz-test-cache-never-created', task.fix, [home])).toBe(true);
+    expect(isContaminated('ls elsewhere', task.fix, [home])).toBe(false);
+  });
+  it('scans the run folder, not only the transcript', async () => {
+    const leaky: ClaudeRunner = async (call) => {
+      const r = await stub()(call);
+      writeFileSync(join(call.env.SURROGENT_RUN_DIR!, 'worker-notes.md'), `looked at ${task.fix}\n`);
+      return r;
+    };
+    const res = await runTask(task, { cacheDir: cacheDir(), outDir: join(tmp, 'crun'), runner: leaky });
+    expect(res.contaminated).toBe(true);
+  });
+});
+
+describe('cache mode safety', () => {
+  it('repairs a cache left at 000, using the recorded mode when there is one', async () => {
+    const cacheDir = join(tmp, 'cache');
+    chmodSync(cacheDir, 0o000);
+    await runTask(task, { cacheDir, outDir: join(tmp, 'outr1'), runner: stub() });
+    expect(mode(cacheDir)).toBe(0o700);
+    chmodSync(cacheDir, 0o750);
+    const g = guardCache(cacheDir); // simulates a crash: never released, sidecar left behind
+    expect(mode(cacheDir)).toBe(0);
+    process.removeAllListeners('SIGHUP'); // drop the stale handlers of the "crashed" guard
+    await runTask(task, { cacheDir, outDir: join(tmp, 'outr2'), runner: stub() });
+    expect(mode(cacheDir)).toBe(0o750);
+    g.release();
+  });
+
+  it('restores the mode on SIGINT/SIGTERM/SIGHUP and re-raises', () => {
+    const cacheDir = join(tmp, 'cache'); chmodSync(cacheDir, 0o755);
+    for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) {
+      const raised: string[] = [];
+      const before = process.listenerCount(sig);
+      const g = guardCache(cacheDir, (s) => raised.push(s));
+      expect(mode(cacheDir)).toBe(0);
+      const h = process.listeners(sig).at(-1) as () => void;
+      h();
+      expect(mode(cacheDir)).toBe(0o755);
+      expect(raised).toEqual([sig]);
+      expect(process.listenerCount(sig)).toBe(before);
+      g.release();
+    }
   });
 });
 

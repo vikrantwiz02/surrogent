@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync }
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { execa } from 'execa';
+import { repairCache } from './cachemode.js';
 
 function sourceOf(url: string): string {
   return !/^[a-z][a-z0-9+.-]*:\/\//i.test(url) && !/^[^/@]+@[^/:]+:/.test(url) && !isAbsolute(url) && existsSync(url)
@@ -17,6 +18,7 @@ export function cachePathFor(url: string, cacheDir: string): string {
 
 // Bare clone cached under a sanitized name; local paths work too. Reused with a fetch.
 export async function cacheRepo(url: string, cacheDir: string): Promise<string> {
+  repairCache(cacheDir);
   const source = sourceOf(url);
   const path = cachePathFor(url, cacheDir);
   if (existsSync(join(path, 'HEAD'))) {

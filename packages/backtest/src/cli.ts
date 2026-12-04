@@ -32,6 +32,8 @@ program.command('run').requiredOption('--tasks <dir>').option('--out <dir>', 'ou
 
 program.command('report').requiredOption('--out <dir>').action((o: { out: string }) => {
   const report = buildReport(loadJudgedRuns(o.out));
+  const bad = Object.values(report.malformedFiles).reduce((a, b) => a + b, 0);
+  if (bad > 0) console.warn(`warning: ${bad} malformed round file(s); each counted as its layer having run and missed`);
   writeFileSync(join(resolve(o.out), 'report.json'), JSON.stringify(report, null, 2) + '\n');
   const md = renderMarkdown(report);
   writeFileSync(join(resolve(o.out), 'report.md'), md);
