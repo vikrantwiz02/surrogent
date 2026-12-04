@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Tests scripts/leak-check.sh against a throwaway git repo with planted files.
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+check="$here/leak-check.sh"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+pass=0; failn=0
+
+ok() { echo "ok - $1"; pass=$((pass+1)); }
+bad() { echo "FAIL - $1"; failn=$((failn+1)); }
+
+newrepo() {
+  rm -rf "$tmp/repo"; mkdir "$tmp/repo"; cd "$tmp/repo"
+  git init -q; git config user.email t@example.com; git config user.name t
+  echo "# clean file" > clean.md
+}
+run() { set +e; out=$("$check" 2>&1); code=$?; set -e; }
+
+printf 'zorblax\n# comment\n' > "$tmp/terms.txt"
+export SURROGENT_LEAK_TERMS="$tmp/terms.txt"
+
+newrepo; git add -A; run
+[ "$code" -eq 0 ] && ok "clean repo passes" || bad "clean repo passes: $out"
+
+newrepo; echo x > notes.local.md; git add -A; run
+if [ "$code" -eq 1 ] && echo "$out" | grep -q "notes.local.md"; then ok ".local.md fails"; else bad ".local.md fails: $out"; fi
+
+newrepo; printf 'token=%s%s\n' "ghp_" "$(printf 'a%.0s' $(seq 36))" > cfg.txt; git add -A; run
+if [ "$code" -eq 1 ] && echo "$out" | grep -q "cfg.txt:1" && echo "$out" | grep -q "GitHub personal token"; then ok "ghp_ token fails"; else bad "ghp_ token fails: $out"; fi
+
+newrepo; echo "this mentions Zorblax here" > doc.md; git add -A; run
+if [ "$code" -eq 1 ] && echo "$out" | grep -q "doc.md:1" && echo "$out" | grep -q "term: zorblax"; then ok "term fails (case-insensitive)"; else bad "term fails: $out"; fi
+
+newrepo; echo "zorblaxes are fine as part of a longer word" > doc.md; git add -A; run
+[ "$code" -eq 0 ] && ok "term inside a longer word passes" || bad "whole-word match: $out"
+
+newrepo; echo "zorblax" > untracked.md; git add clean.md; run
+[ "$code" -eq 0 ] && ok "untracked files ignored" || bad "untracked files ignored: $out"
+
+newrepo; echo "zorblax" > doc.md; git add -A
+SURROGENT_LEAK_TERMS="$tmp/missing.txt" run
+if [ "$code" -eq 0 ] && echo "$out" | grep -q "NOTICE"; then ok "missing terms file skips terms check"; else bad "missing terms file: $out"; fi
+
+echo "$pass passed, $failn failed"
+[ "$failn" -eq 0 ]

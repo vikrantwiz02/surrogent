@@ -1,0 +1,11 @@
+name: leak-check
+on:
+  push:
+  pull_request:
+jobs:
+  leak-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: scripts/test-leak-check.sh
+      - run: scripts/leak-check.sh
