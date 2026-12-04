@@ -7,7 +7,7 @@ import type { BacktestTask } from './dataset.js';
 import { cacheRepo, snapshotAt } from './snapshot.js';
 
 // Writes `data` at base/rel without following symlinks or leaving base.
-function safeWrite(base: string, rel: string, data: Buffer): void {
+export function safeWrite(base: string, rel: string, data: Buffer): void {
   const realBase = realpathSync(base);
   const parts = rel.split('/').filter(Boolean);
   let cur = realBase;
@@ -45,7 +45,7 @@ async function passes(dir: string, command: string): Promise<boolean> {
   }
 }
 
-async function setupAndTest(dir: string, task: BacktestTask): Promise<boolean> {
+export async function setupAndTest(dir: string, task: BacktestTask): Promise<boolean> {
   if (task.setup_command && !(await passes(dir, task.setup_command))) return false;
   return passes(dir, task.test_command);
 }

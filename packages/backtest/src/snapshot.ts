@@ -3,13 +3,22 @@ import { tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { execa } from 'execa';
 
+function sourceOf(url: string): string {
+  return !/^[a-z][a-z0-9+.-]*:\/\//i.test(url) && !/^[^/@]+@[^/:]+:/.test(url) && !isAbsolute(url) && existsSync(url)
+    ? resolve(url) : url;
+}
+
+// Where cacheRepo keeps the bare clone of `url`. No network, no checks.
+export function cachePathFor(url: string, cacheDir: string): string {
+  const name = sourceOf(url).replace(/\.git$/, '').replace(/^[a-z][a-z0-9+.-]*:\/\//i, '')
+    .replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^[._]+/, '') || 'repo';
+  return join(resolve(cacheDir), `${name}.git`);
+}
+
 // Bare clone cached under a sanitized name; local paths work too. Reused with a fetch.
 export async function cacheRepo(url: string, cacheDir: string): Promise<string> {
-  const source = !/^[a-z][a-z0-9+.-]*:\/\//i.test(url) && !/^[^/@]+@[^/:]+:/.test(url) && !isAbsolute(url) && existsSync(url)
-    ? resolve(url) : url;
-  const name = source.replace(/\.git$/, '').replace(/^[a-z][a-z0-9+.-]*:\/\//i, '')
-    .replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^[._]+/, '') || 'repo';
-  const path = join(resolve(cacheDir), `${name}.git`);
+  const source = sourceOf(url);
+  const path = cachePathFor(url, cacheDir);
   if (existsSync(join(path, 'HEAD'))) {
     await execa('git', ['-C', path, 'fetch', '--prune', '--tags', 'origin', '+refs/heads/*:refs/heads/*']);
   } else {

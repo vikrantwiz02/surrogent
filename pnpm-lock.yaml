@@ -23,6 +23,12 @@ importers:
 
   packages/backtest:
     dependencies:
+      '@surrogent/brain':
+        specifier: workspace:*
+        version: link:../brain
+      commander:
+        specifier: ^12.1.0
+        version: 12.1.0
       execa:
         specifier: ^9.5.0
         version: 9.6.1

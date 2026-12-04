@@ -18,5 +18,12 @@
   },
   "devDependencies": {
     "execa": "^9.5.0"
-  }
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "main": "./dist/index.js"
 }
