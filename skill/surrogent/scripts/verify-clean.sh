@@ -5,7 +5,8 @@
 # Uncommitted files in <repo-dir> are not in the clone, so nothing passes only
 # because of local leftovers. The temp folder is always removed.
 # The clone and the command run through run-checks.sh, so the command gets its
-# outward-step tripwire and its credential-free environment with a temp HOME.
+# outward-step tripwire, its credential-free environment with a temp HOME (accident
+# prevention only) and its credential-path sandbox (see run-checks.sh).
 # Exits 0 when the command passed, 1 when it (or the clone) failed, 2 on bad usage.
 set -uo pipefail
 

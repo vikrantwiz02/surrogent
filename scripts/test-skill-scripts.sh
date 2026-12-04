@@ -157,6 +157,43 @@ tailtxt=$(field "$envout" j.logTail)
 grep -qx "GH_TOKEN=unset" <<< "$tailtxt" && grep -qx "SSH_AUTH_SOCK=unset" <<< "$tailtxt" \
   && ok "verify-clean: checks run without GH_TOKEN and SSH_AUTH_SOCK" || bad "verify-clean env: $tailtxt"
 
+# Credential-path sandbox (macOS sandbox-exec). The "real home" is a temp folder with
+# fake credential files, so no real credential is ever read.
+if [ "$(uname -s)" = Darwin ] && [ -x /usr/bin/sandbox-exec ]; then
+  fakereal="$tmp/fakereal"
+  mkdir -p "$fakereal/.ssh" "$fakereal/.config/gh"
+  echo fake-key > "$fakereal/.ssh/id_test"
+  echo fake-gh > "$fakereal/.config/gh/hosts.yml"
+  echo fake-netrc > "$fakereal/.netrc"
+  echo plain > "$fakereal/notes.txt"
+  cat > "$tmp/readcreds.sh" <<'SH'
+#!/usr/bin/env bash
+home=$1; shift
+for f in "$@"; do
+  if cat "$home/$f" >/dev/null 2>&1; then echo "$f=read"; else echo "$f=denied"; fi
+done
+if echo x > "$1/.ssh/new_key" 2>/dev/null; then echo "write=allowed"; else echo "write=denied"; fi
+SH
+  # The file names are arguments, not script lines, so the tripwire scan stays out of it.
+  files=(.ssh/id_test .config/gh/hosts.yml .netrc notes.txt)
+  set +e
+  sbout=$(SURROGENT_REAL_HOME="$fakereal" "$scripts/run-checks.sh" "$repo" bash "$tmp/readcreds.sh" "$fakereal" "${files[@]}" 2>/dev/null)
+  set -e
+  sbtail=$(field "$sbout" j.logTail)
+  for f in .ssh/id_test .config/gh/hosts.yml .netrc; do
+    grep -qx "$f=denied" <<< "$sbtail" && ok "sandbox: reading ~/$f fails" || bad "sandbox read $f: $sbtail"
+  done
+  grep -qx "write=denied" <<< "$sbtail" && ok "sandbox: writing under ~/.ssh fails" || bad "sandbox write: $sbtail"
+  grep -qx "notes.txt=read" <<< "$sbtail" && ok "sandbox: a normal file in the home stays readable" || bad "sandbox normal file: $sbtail"
+  set +e
+  nsout=$(SURROGENT_REAL_HOME="$fakereal" SURROGENT_CHECKS_NO_SANDBOX=1 "$scripts/run-checks.sh" "$repo" bash "$tmp/readcreds.sh" "$fakereal" "${files[@]}" 2>"$tmp/nswarn")
+  set -e
+  grep -qx ".ssh/id_test=read" <<< "$(field "$nsout" j.logTail)" && grep -q "warning: SURROGENT_CHECKS_NO_SANDBOX=1" "$tmp/nswarn" \
+    && ok "sandbox: SURROGENT_CHECKS_NO_SANDBOX=1 turns it off with a warning" || bad "no-sandbox: $nsout $(cat "$tmp/nswarn")"
+else
+  echo "NOTICE: not macOS with sandbox-exec; skipping the credential-path sandbox tests."
+fi
+
 # --- verify-clean.sh ---
 set +e; out=$("$scripts/verify-clean.sh" "$repo" work test -f work.txt); code=$?; set -e
 [ "$code" -eq 0 ] && [ "$(field "$out" j.ok)" = true ] && [ "$(field "$out" j.exitCode)" = 0 ] \

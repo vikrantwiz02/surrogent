@@ -6,7 +6,8 @@
 # changedTracked is empty when <dir> is not a git work tree.
 # Exits 0 when the command passed, 1 when it failed or was refused, 2 on bad usage.
 #
-# Two layers keep checks local:
+# Three layers keep checks local. Layers 1 and 2 prevent accidents; only layer 3
+# enforces anything, and only for the listed credential files.
 #
 # 1. Tripwire (advisory). The script a shell will execute is scanned before anything
 #    runs: the file argument of bash/sh/zsh/dash/ksh (as in "bash checks.sh"), or the
@@ -18,7 +19,8 @@
 #    around (quoting, variables, make targets, npm scripts), so this only catches
 #    honest mistakes; it is not a security boundary.
 #
-# 2. Credential-free environment (limits the damage). The command runs with a clean
+# 2. Credential-free environment (accident prevention, not a boundary). The command
+#    runs with a clean
 #    environment: only PATH, LANG, LC_*, TERM, TMPDIR, CI, USER, LOGNAME, SHELL,
 #    toolchain locations (PNPM_HOME, NVM_DIR, VOLTA_HOME, JAVA_HOME, GOPATH, GOROOT,
 #    GOMODCACHE, GOCACHE, RUSTUP_HOME, PYENV_ROOT, VIRTUAL_ENV, CONDA_PREFIX) and the
@@ -30,17 +32,34 @@
 #    Also set: GIT_TERMINAL_PROMPT=0; git credential helpers off (GIT_CONFIG_COUNT=1,
 #    credential.helper="", and GIT_CONFIG_NOSYSTEM=1 so a system-wide helper such as
 #    osxkeychain is not loaded); NPM_CONFIG_USERCONFIG = an empty file.
-#    HOME is a fresh temp folder, so file-based logins (~/.config/gh, ~/.npmrc,
-#    ~/.pypirc, ~/.cargo/credentials.toml, ~/.aws, ~/.docker/config.json, ~/.netrc,
-#    ~/.ssh) are out of reach. To keep toolchains working, credential-free caches
+#    HOME is a fresh temp folder, so tools that look for logins under $HOME
+#    (~/.config/gh, ~/.npmrc, ~/.pypirc, ~/.aws, ~/.netrc, ...) do not find them.
+#    That is not a boundary: a check can still read the real home by absolute path,
+#    which is what layer 3 is for. To keep toolchains working, credential-free caches
 #    and installs under the real home are passed by path when they exist and are not
 #    already set: PNPM_HOME, NVM_DIR, RUSTUP_HOME, PYENV_ROOT, GOPATH and the npm
 #    cache. CARGO_HOME is not passed, because it holds cargo's registry token; cargo
 #    downloads crates again instead. SURROGENT_CHECKS_REAL_HOME=1 keeps the real HOME
-#    for a toolchain that cannot cope (credentials in the environment are still
-#    removed).
-#    Network access itself is not blocked here; full isolation is left to the app's
-#    sandbox.
+#    for a toolchain that cannot cope. Credentials in the environment are still
+#    removed, but every login file under the real HOME that layer 3 does not cover
+#    (all of them where there is no sandbox) is then found by the usual tools.
+#
+# 3. Credential-path sandbox. The command cannot read or write these paths under the
+#    real home ($SURROGENT_REAL_HOME, else $HOME; the override exists for tests):
+#    .ssh .config/gh .aws .config/gcloud .kube .gnupg Library/Keychains (folders),
+#    .npmrc .yarnrc.yml .pypirc .cargo/credentials .cargo/credentials.toml
+#    .git-credentials .netrc .docker/config.json (files).
+#    - macOS: sandbox-exec with a profile that allows everything else. The home is
+#      passed with -D, never spliced into the profile text. The profile also denies
+#      mach-lookup of com.apple.SecurityServer, so the keychain cannot be queried;
+#      git, node and pnpm work under it.
+#    - Linux: bwrap when installed, binding the whole filesystem and masking those
+#      paths (folders with tmpfs, files with /dev/null). Without bwrap, or where bwrap
+#      cannot start, a one-line warning is printed and the checks run without it.
+#    - SURROGENT_CHECKS_NO_SANDBOX=1 turns layer 3 off, with a warning.
+#
+# Network access itself is not blocked by any layer; full network isolation is left
+# to the app's sandbox.
 set -uo pipefail
 
 if [ $# -lt 2 ] || [ ! -d "$1" ]; then
@@ -155,6 +174,43 @@ for name in "${keep[@]}"; do
 done
 
 real_home=${HOME:-}
+
+# --- credential-path sandbox (layer 3) ---
+cred_dirs=(.ssh .config/gh .aws .config/gcloud .kube .gnupg Library/Keychains)
+cred_files=(.npmrc .yarnrc.yml .pypirc .cargo/credentials .cargo/credentials.toml .git-credentials .netrc .docker/config.json)
+sandbox=()
+sandbox_home=${SURROGENT_REAL_HOME:-$real_home}
+if [ -n "$sandbox_home" ] && [ -d "$sandbox_home" ]; then sandbox_home=$(cd "$sandbox_home" && pwd -P); fi
+warn() { echo "run-checks.sh: warning: $*" >&2; }
+if [ "${SURROGENT_CHECKS_NO_SANDBOX:-}" = "1" ]; then
+  warn "SURROGENT_CHECKS_NO_SANDBOX=1: checks can read credential files under $sandbox_home"
+elif [ -z "$sandbox_home" ]; then
+  warn "no home folder known; checks run without the credential-path sandbox"
+elif [ "$(uname -s)" = Darwin ]; then
+  if [ -x /usr/bin/sandbox-exec ]; then
+    # The profile text is built only from the constant names above; the home path
+    # arrives as the REAL_HOME parameter.
+    profile='(version 1)
+(allow default)
+(deny file-read* file-write*'
+    for d in "${cred_dirs[@]}"; do profile+=$'\n  (subpath (string-append (param "REAL_HOME") "/'"$d"'"))'; done
+    for f in "${cred_files[@]}"; do profile+=$'\n  (literal (string-append (param "REAL_HOME") "/'"$f"'"))'; done
+    profile+=$')\n(deny mach-lookup (global-name "com.apple.SecurityServer"))'
+    sandbox=(/usr/bin/sandbox-exec -D "REAL_HOME=$sandbox_home" -p "$profile")
+  else
+    warn "sandbox-exec not found; checks run without the credential-path sandbox"
+  fi
+elif command -v bwrap >/dev/null 2>&1; then
+  if bwrap --dev-bind / / true >/dev/null 2>&1; then
+    sandbox=(bwrap --dev-bind / / --die-with-parent)
+    for d in "${cred_dirs[@]}"; do [ -d "$sandbox_home/$d" ] && sandbox+=(--tmpfs "$sandbox_home/$d"); done
+    for f in "${cred_files[@]}"; do [ -f "$sandbox_home/$f" ] && sandbox+=(--ro-bind /dev/null "$sandbox_home/$f"); done
+  else
+    warn "bwrap cannot start here; checks run without the credential-path sandbox"
+  fi
+else
+  warn "bwrap not found; checks run without the credential-path sandbox"
+fi
 if [ "${SURROGENT_CHECKS_REAL_HOME:-}" = "1" ] && [ -n "$real_home" ]; then
   envargs+=("HOME=$real_home")
 else
@@ -181,7 +237,7 @@ tracked() { git -C "$dir" status --porcelain --untracked-files=no 2>/dev/null; }
 before=""
 [ "$is_git" -eq 1 ] && before=$(tracked)
 
-(cd "$dir" && exec env -i "${envargs[@]}" "$@") >"$log" 2>&1 </dev/null
+(cd "$dir" && exec env -i "${envargs[@]}" ${sandbox[@]+"${sandbox[@]}"} "$@") >"$log" 2>&1 </dev/null
 code=$?
 
 changed=""
