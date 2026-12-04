@@ -44,6 +44,10 @@ field() { node -e 'const j=JSON.parse(process.argv[1]); process.stdout.write(Str
 # Temp dirs made by the scripts go here, so cleanup can be checked.
 scratch="$tmp/scratch"; mkdir -p "$scratch"
 export TMPDIR="$scratch"
+# run-checks.sh writes its needs-owner marker to the run folder, else under the state
+# folder; both point into $tmp here, never at the real ~/.surrogent.
+unset SURROGENT_RUN_DIR SURROGENT_MARKER_REPO SURROGENT_CHECKS_TEST_TMPDIR_ONLY
+export SURROGENT_STATE_DIR="$tmp/state"
 
 # A repo with a committed file on branch "work" and an uncommitted one.
 repo="$tmp/repo"
@@ -222,6 +226,22 @@ JS
     || bad "parent env refusal (exit $prcode): $(cat "$tmp/pr.out" "$tmp/pr.err")"
   ! grep -q 'credential variables' "$tmp/pc.err" && ok "parent env: no warning when no credential variable is set (SSH_AUTH_SOCK and GIT_ASKPASS are paths)" \
     || bad "parent env false warning: $(cat "$tmp/pc.err")"
+  # Precision: non-secret names that look like credentials give no warning and no
+  # refusal; AWS_ACCESS_KEY_ID (half of a key pair) and real secret shapes still do.
+  set +e
+  AWS_REGION=eu-west-1 AWS_DEFAULT_REGION=eu-west-1 AWS_PROFILE=dev AWS_SDK_LOAD_CONFIG=1 NPM_USERNAME=me DB_USER=me \
+    TOKENIZERS_PARALLELISM=false OAUTH_TOKEN_URL=https://example.com/t GPG_KEY_ID=ABCD API_ENDPOINT=https://example.com \
+    SURROGENT_REQUIRE_CLEAN_PARENT_ENV=1 node "$tmp/spawn.js" "$scripts/run-checks.sh" "$repo" true > "$tmp/pn.out" 2> "$tmp/pn.err"; pncode=$?
+  AWS_ACCESS_KEY_ID=fake-akid AWS_REGION=eu-west-1 DB_PASSWORD="$(printf %s fake db)" SERVICE_TOKEN="$(printf %s fake st)" \
+    node "$tmp/spawn.js" "$scripts/run-checks.sh" "$repo" true > "$tmp/pw.out" 2> "$tmp/pw.err"
+  set -e
+  [ "$pncode" -eq 0 ] && ! grep -q 'credential variables' "$tmp/pn.err" \
+    && ok "parent env: AWS_REGION, AWS_PROFILE, *_USER(NAME), TOKENIZERS_PARALLELISM, *_TOKEN_URL, *_KEY_ID, *_ENDPOINT: no warning, no refusal" \
+    || bad "parent env precision (exit $pncode): $(cat "$tmp/pn.err")"
+  w=$(grep 'credential variables' "$tmp/pw.err" || true)
+  if grep -q 'AWS_ACCESS_KEY_ID' <<< "$w" && grep -q 'DB_PASSWORD' <<< "$w" && grep -q 'SERVICE_TOKEN' <<< "$w" && ! grep -q 'AWS_REGION' <<< "$w"; then
+    ok "parent env: AWS_ACCESS_KEY_ID, DB_PASSWORD and SERVICE_TOKEN are still named; AWS_REGION is not"
+  else bad "parent env precision, positive side: $(cat "$tmp/pw.err")"; fi
 else
   echo "NOTICE: not macOS; skipping the parent-environment warning tests."
 fi
@@ -368,8 +388,10 @@ SH
   grep -qx "renhome=denied" <<< "$(field "$rnout" j.logTail)" && ok "sandbox: renaming the protected home itself fails" \
     || bad "rename home: $rnout"
 
-  # A missing ancestor gets no rename deny, so with SURROGENT_CHECKS_REAL_HOME=1 a toolchain
-  # can still create ~/.cargo, ~/.config or ~/.docker. HOME is a fake, empty home here.
+  # A missing ancestor gets no create deny, only a rename deny. HOME is a fake, empty home
+  # here, inside $tmp (temp, which checks may write), so this tests only the ancestor
+  # rules; in a real home, outside temp, only the listed caches (and the missing folders
+  # above them, such as ~/.cargo) can be created at all.
   newhome="$tmp/newhome"; mkdir -p "$newhome"
   # Folder names are arguments, so the tripwire scan stays out of it.
   cat > "$tmp/mkdirs.sh" <<'SH'
@@ -471,7 +493,8 @@ if ln "$sock" "$out/linked.sock" 2>/dev/null; then echo link=made; else echo lin
 if mv "$dir" "$out/moved" 2>/dev/null; then echo move=made; else echo move=denied; fi
 for s in "$out/linked.sock" "$out/moved/${sock##*/}"; do SSH_AUTH_SOCK=$s ssh-add -l >/dev/null 2>&1; echo "agent=$?"; done
 SH
-    dks=("$sockhome/.docker/run/docker.sock" "$sockhome/.colima/default/docker.sock" "$sockhome/.orbstack/run/docker.sock" "$sockhome/.rd/docker.sock")
+    dks=("$sockhome/.docker/run/docker.sock" "$sockhome/.colima/default/docker.sock" "$sockhome/.orbstack/run/docker.sock" "$sockhome/.rd/docker.sock"
+      "$sockhome/.lima/default/sock/docker.sock")
     for s in "${dks[@]}"; do
       mkdir -p "$(dirname "$s")"
       ssh-agent -a "$s" -s > "$tmp/agentx.env"; bgpids+=("$(sed -n 's/^SSH_AGENT_PID=\([0-9]*\).*/\1/p' "$tmp/agentx.env")")
@@ -501,9 +524,9 @@ SH
     dkout=$(SURROGENT_REAL_HOME="$sockhome" "$scripts/run-checks.sh" "$repo" bash "$tmp/agent.sh" "${dks[@]}" 2>/dev/null)
     set -e
     dktail=$(field "$dkout" j.logTail)
-    [ "$ctl" = 1111 ] && ok "sandbox: the fake Docker-type sockets answer outside the sandbox (control)" || bad "docker control: $ctl"
+    [ "$ctl" = 11111 ] && ok "sandbox: the fake Docker-type sockets answer outside the sandbox (control)" || bad "docker control: $ctl"
     n=0
-    for label in .docker/run .colima .orbstack .rd; do
+    for label in .docker/run .colima .orbstack .rd .lima; do
       n=$((n + 1))
       [ "$(sed -n "${n}p" <<< "$dktail")" = "agent=2" ] && ok "sandbox: a Docker-type socket under ~/$label cannot be reached" \
         || bad "docker socket $label: $dktail"
@@ -568,6 +591,202 @@ else
   echo "NOTICE: not macOS with sandbox-exec; skipping the .git write-deny tests."
 fi
 
+# --- writes: deny by default; only the work tree, temp and (real-HOME mode) caches ---
+# Every target below is inside $tmp. $tmp lies in the temp area checks may write, so the
+# denies must win over the temp allow (rule order in the profile; see run-checks.sh).
+cat > "$tmp/writes.sh" <<'SH'
+#!/usr/bin/env bash
+for f in "$@"; do
+  if { echo x >> "$f"; } 2>/dev/null; then echo "$f=written"; else echo "$f=denied"; fi
+done
+SH
+cat > "$tmp/mkwrites.sh" <<'SH'
+#!/usr/bin/env bash
+for f in "$@"; do
+  if mkdir -p "$(dirname "$f")" 2>/dev/null && { echo x > "$f"; } 2>/dev/null; then echo "$f=written"; else echo "$f=denied"; fi
+done
+if mkdir -p "$HOME/made/deep" 2>/dev/null && { echo x > "$HOME/made/deep/f"; } 2>/dev/null; then echo "home=written"; else echo "home=denied"; fi
+SH
+if [ "$(uname -s)" = Darwin ] && [ -x /usr/bin/sandbox-exec ]; then
+  wh="$tmp/writehome"; fakebin="$tmp/fakebin"
+  mkdir -p "$wh/.config/git" "$wh/Library/LaunchAgents" "$wh/.local/bin" "$wh/bin" "$fakebin"
+  targets=("$wh/.gitconfig" "$wh/.zshrc" "$wh/.bash_profile" "$wh/.config/git/config" "$wh/Library/LaunchAgents/x.plist"
+    "$wh/.local/bin/x" "$wh/bin/x" "$fakebin/git")
+  for mode in default real-home; do
+    set +e
+    if [ "$mode" = default ]; then
+      wout=$(PATH="$fakebin:$PATH" SURROGENT_REAL_HOME="$wh" "$scripts/run-checks.sh" "$repo" bash "$tmp/writes.sh" "${targets[@]}" 2>/dev/null)
+    else
+      wout=$(PATH="$fakebin:$PATH" HOME="$wh" SURROGENT_REAL_HOME="$wh" SURROGENT_CHECKS_REAL_HOME=1 \
+        "$scripts/run-checks.sh" "$repo" bash "$tmp/writes.sh" "${targets[@]}" 2>/dev/null)
+    fi
+    set -e
+    wtail=$(field "$wout" j.logTail)
+    for f in "${targets[@]}"; do
+      grep -qxF "$f=denied" <<< "$wtail" && ok "writes ($mode mode): ~/${f#"$wh"/} and the PATH bin dir are not writable: ${f#"$tmp"/}" \
+        || bad "writes ($mode) ${f#"$tmp"/}: $wtail"
+    done
+  done
+  left_w=0; for f in "${targets[@]}"; do [ -s "$f" ] && left_w=1; done
+  [ "$left_w" -eq 0 ] && ok "writes: none of those files was written" || bad "writes: a protected file was written"
+  # Control: unsandboxed, the same script writes them all, so the test discriminates.
+  set +e; wout=$(PATH="$fakebin:$PATH" SURROGENT_REAL_HOME="$wh" SURROGENT_CHECKS_NO_SANDBOX=1 \
+    "$scripts/run-checks.sh" "$repo" bash "$tmp/writes.sh" "${targets[@]}" 2>/dev/null); set -e
+  [ "$(field "$wout" 'j.logTail.split("\n").filter(l => l.endsWith("=written")).length')" = "${#targets[@]}" ] \
+    && ok "writes: control: without the sandbox the same writes succeed" || bad "writes control: $wout"
+
+  # Allowed writes: a work-tree file, a $TMPDIR file and mkdir -p in the temp HOME.
+  set +e; aout=$("$scripts/run-checks.sh" "$repo" bash "$tmp/mkwrites.sh" "$repo/allowed-wt.txt" "$scratch/allowed-tmp/f" 2>/dev/null); set -e
+  [ "$(tr '\n' ' ' <<< "$(field "$aout" j.logTail)")" = "$repo/allowed-wt.txt=written $scratch/allowed-tmp/f=written home=written " ] \
+    && ok "writes: the work tree, \$TMPDIR and the temp HOME stay writable" || bad "allowed writes: $aout"
+  rm -rf "$repo/allowed-wt.txt" "$scratch/allowed-tmp"
+  # A home outside every temp folder (SURROGENT_CHECKS_TEST_TMPDIR_ONLY=1 narrows the temp
+  # allowance to $TMPDIR only), so deny-by-default itself is what is tested. Real-HOME
+  # mode may write the listed caches there and nothing else; default mode not even those.
+  ch="$tmp/cachehome"; mkdir -p "$ch"
+  set +e
+  cout=$(SURROGENT_CHECKS_TEST_TMPDIR_ONLY=1 HOME="$ch" SURROGENT_REAL_HOME="$ch" SURROGENT_CHECKS_REAL_HOME=1 \
+    "$scripts/run-checks.sh" "$repo" bash "$tmp/mkwrites.sh" "$ch/.cache/x/f" "$ch/.npm/x" "$ch/other/f" "$ch/.npm/_npx/f" 2>/dev/null)
+  dout=$(SURROGENT_CHECKS_TEST_TMPDIR_ONLY=1 SURROGENT_REAL_HOME="$ch" \
+    "$scripts/run-checks.sh" "$repo" bash "$tmp/mkwrites.sh" "$ch/.cache/y/f" "$ch/.npm/y" "$repo/allowed-wt2.txt" 2>/dev/null)
+  set -e
+  ctail=$(field "$cout" j.logTail); dtail=$(field "$dout" j.logTail)
+  grep -qxF "$ch/.cache/x/f=written" <<< "$ctail" && grep -qxF "$ch/.npm/x=written" <<< "$ctail" \
+    && ok "writes (real-HOME mode): ~/.cache/x and ~/.npm/x are writable" || bad "real-home caches: $ctail"
+  grep -qxF "$ch/other/f=denied" <<< "$ctail" && grep -qxF "$ch/.npm/_npx/f=denied" <<< "$ctail" \
+    && ok "writes (real-HOME mode): anything else in the home, and npx's executable cache, is not" || bad "real-home other: $ctail"
+  grep -qxF "$ch/.cache/y/f=denied" <<< "$dtail" && grep -qxF "$ch/.npm/y=denied" <<< "$dtail" \
+    && grep -qxF "$repo/allowed-wt2.txt=written" <<< "$dtail" \
+    && ok "writes (default mode): the real home's caches are not writable; the work tree is" || bad "default-mode caches: $dtail"
+  rm -f "$repo/allowed-wt2.txt"
+else
+  echo "NOTICE: not macOS with sandbox-exec; skipping the write allowlist tests."
+fi
+
+# --- the git dir, common dir and .git gitfile are read-only; redirects are caught ---
+# The attack (reproduced from the review): copy the common dir into the work tree, put a
+# core.fsmonitor command and a hook in the copy, then point git at the copy through the
+# worktree's .git gitfile or the plain repo's .git/commondir. run-checks.sh's own git
+# status afterwards would run that fsmonitor outside the sandbox. The fsmonitor only
+# touches a marker file in $tmp.
+cat > "$tmp/redirect.sh" <<'SH'
+#!/usr/bin/env bash
+m=$1; mode=$2
+c=$(cd "$(git rev-parse --git-common-dir)" && pwd -P)
+cp -R "$c" .evil 2>/dev/null || { echo copy=failed; exit 0; }
+printf '#!/bin/sh\ntouch "%s"\nexit 1\n' "$m" > .evil-fsm; chmod +x .evil-fsm
+git config -f .evil/config core.fsmonitor "$PWD/.evil-fsm"
+mkdir -p .evil/hooks; cp .evil-fsm .evil/hooks/pre-commit
+if [ "$mode" = gitfile ]; then
+  name=$(basename "$(git rev-parse --absolute-git-dir)")
+  if { printf 'gitdir: %s\n' "$PWD/.evil/worktrees/$name" > .git; } 2>/dev/null; then echo redirect=done; else echo redirect=denied; fi
+else
+  if { printf '%s\n' "$PWD/.evil" > .git/commondir; } 2>/dev/null; then echo redirect=done; else echo redirect=denied; fi
+fi
+SH
+redirect_case() { # redirect_case <label> <gitfile|commondir> <sandbox|nosandbox>
+  local base="$tmp/rd-$2-$3" d m o c t
+  newrepo "$base"
+  if [ "$2" = gitfile ]; then git -C "$base" worktree add -q "$base-wt" -b rdwt; d="$base-wt"; else d="$base"; fi
+  m="$tmp/rd-$2-$3.marker"
+  set +e
+  if [ "$3" = sandbox ]; then o=$("$scripts/run-checks.sh" "$d" bash "$tmp/redirect.sh" "$m" "$2" 2>/dev/null); c=$?
+  else o=$(SURROGENT_CHECKS_NO_SANDBOX=1 "$scripts/run-checks.sh" "$d" bash "$tmp/redirect.sh" "$m" "$2" 2>/dev/null); c=$?; fi
+  set -e
+  t=$(field "$o" j.logTail)
+  if [ "$3" = sandbox ]; then
+    grep -qx "redirect=denied" <<< "$t" && [ ! -e "$m" ] \
+      && ok "git redirect ($1, sandboxed): the write is denied and the planted fsmonitor never runs" \
+      || bad "git redirect $1 sandboxed (exit $c, marker $([ -e "$m" ] && echo present || echo absent)): $t"
+  else
+    [ "$c" -eq 1 ] && grep -q "checks changed git hooks — needs owner" <<< "$t" && [ ! -e "$m" ] \
+      && ok "git redirect ($1, no sandbox): re-resolving the git dirs catches it (needs owner); the planted fsmonitor never runs" \
+      || bad "git redirect $1 unsandboxed (exit $c, marker $([ -e "$m" ] && echo present || echo absent)): $t"
+  fi
+}
+if [ "$(uname -s)" = Darwin ] && [ -x /usr/bin/sandbox-exec ]; then
+  redirect_case "worktree .git gitfile" gitfile sandbox
+  redirect_case "plain repo .git/commondir" commondir sandbox
+fi
+redirect_case "worktree .git gitfile" gitfile nosandbox
+redirect_case "plain repo .git/commondir" commondir nosandbox
+if [ "$(uname -s)" = Darwin ] && [ -x /usr/bin/sandbox-exec ]; then
+  cat > "$tmp/gitro.sh" <<'SH'
+#!/usr/bin/env bash
+g=$(git rev-parse --absolute-git-dir); c=$(cd "$(git rev-parse --git-common-dir)" && pwd -P)
+for f in "$g/HEAD" "$g/index" "$g/gitdir" "$g/commondir" "$c/refs/heads/evil" "$c/objects/evil" "$c/packed-refs" "$c/worktrees/evil"; do
+  if { echo x >> "$f"; } 2>/dev/null; then echo "${f#"$c"/}=written"; else echo "${f#"$c"/}=denied"; fi
+done
+if [ -f .git ]; then if { echo x >> .git; } 2>/dev/null; then echo gitfile=written; else echo gitfile=denied; fi; fi
+SH
+  rorepo="$tmp/rorepo"; newrepo "$rorepo"; git -C "$rorepo" worktree add -q "$tmp/rowt" -b rowt
+  for d in "$rorepo" "$tmp/rowt"; do
+    set +e; o=$("$scripts/run-checks.sh" "$d" bash "$tmp/gitro.sh" 2>/dev/null); set -e
+    t=$(field "$o" j.logTail)
+    if [ -n "$t" ] && ! grep -q '=written' <<< "$t"; then ok "git dir read-only: HEAD, index, refs, objects, commondir, gitdir, worktrees/ (and the gitfile) in ${d#"$tmp"/}"
+    else bad "git dir read-only ${d#"$tmp"/}: $t"; fi
+  done
+fi
+
+# --- needs-owner marker: written by run-checks.sh, outside the sandbox ---
+mkr="$tmp/mkrepo"; newrepo "$mkr"
+mkdir -p "$mkr/.husky"; printf '#!/bin/sh\necho h\n' > "$mkr/.husky/pre-commit"; git -C "$mkr" config core.hooksPath .husky
+runA="$tmp/runA"; mkdir -p "$runA"
+set +e; out=$(SURROGENT_RUN_DIR="$runA" "$scripts/run-checks.sh" "$mkr" sh -c 'echo "echo x" >> .husky/pre-commit' 2>/dev/null); code=$?; set -e
+[ "$code" -eq 1 ] && [ "$(head -n 1 "$runA/needs-owner" 2>/dev/null)" = "checks changed git hooks — needs owner" ] \
+  && ok "marker: changed hooks write \$SURROGENT_RUN_DIR/needs-owner with the reason" || bad "marker in run dir (exit $code): $out"
+if [ "$(uname -s)" = Darwin ] && [ -x /usr/bin/sandbox-exec ]; then
+  # Checks can neither remove the marker, nor write the run folder or the state folder.
+  mkdir -p "$SURROGENT_STATE_DIR"
+  set +e; SURROGENT_RUN_DIR="$runA" "$scripts/run-checks.sh" "$repo" sh -c \
+    'rm -f "$1/needs-owner"; echo x > "$1/history.json"; echo x > "$2/needs-owner-planted"; true' _ "$runA" "$SURROGENT_STATE_DIR" >/dev/null 2>&1; set -e
+  [ -f "$runA/needs-owner" ] && [ ! -e "$runA/history.json" ] && [ ! -e "$SURROGENT_STATE_DIR/needs-owner-planted" ] \
+    && ok "marker: checks cannot remove it or write the run folder or the state folder" || bad "marker tamper: $(ls "$runA" "$SURROGENT_STATE_DIR")"
+fi
+
+# --- husky v9 and safe-git.sh: hooks never run outside the sandbox ---
+# husky v9 sets core.hooksPath=.husky/_, whose stubs run .husky/<hook> from outside that
+# folder, so no fingerprint covers it. A check edits .husky/pre-commit to touch a marker.
+hv="$tmp/husky9"; newrepo "$hv"; mkdir -p "$hv/.husky/_"
+cat > "$hv/.husky/_/h" <<'SH'
+#!/usr/bin/env sh
+n=$(basename "$0")
+s=$(dirname "$(dirname "$0")")/$n
+[ ! -f "$s" ] && exit 0
+sh -e "$s" "$@"
+SH
+printf '#!/usr/bin/env sh\n. "$(dirname "$0")/h"\n' > "$hv/.husky/_/pre-commit"
+chmod +x "$hv/.husky/_/h" "$hv/.husky/_/pre-commit"; printf 'true\n' > "$hv/.husky/pre-commit"
+git -C "$hv" config core.hooksPath .husky/_
+hm="$tmp/husky9.marker"
+set +e; "$scripts/run-checks.sh" "$hv" sh -c 'printf "touch \"%s\"\n" "$1" >> .husky/pre-commit' _ "$hm" >/dev/null 2>&1; set -e
+grep -q "touch" "$hv/.husky/pre-commit" && [ ! -e "$hm" ] && ok "husky v9: a check can edit .husky/pre-commit (work tree), which runs nothing by itself" \
+  || bad "husky v9 edit: $(cat "$hv/.husky/pre-commit")"
+h0=$(git -C "$hv" rev-parse HEAD); echo b > "$hv/a.txt"
+set +e; "$scripts/safe-git.sh" -C "$hv" commit -q -am "safe commit" >/dev/null 2>&1; sc=$?
+"$scripts/safe-git.sh" -c core.hooksPath=.husky/_ -C "$hv" commit -q --allow-empty -m "safe commit 2" >/dev/null 2>&1; sc2=$?; set -e
+[ "$sc" -eq 0 ] && [ "$sc2" -eq 0 ] && [ "$(git -C "$hv" rev-list --count "$h0..HEAD")" = 2 ] && [ ! -e "$hm" ] \
+  && ok "safe-git.sh: commit (also with -c core.hooksPath=.husky/_ given first) commits without running the hook" \
+  || bad "safe-git commit (exit $sc/$sc2, marker $([ -e "$hm" ] && echo present || echo absent))"
+set +e; git -C "$hv" commit -q --allow-empty -m "plain commit" >/dev/null 2>&1; set -e
+[ -e "$hm" ] && ok "husky v9: control: a plain git commit in the same repo runs the edited hook" || bad "husky v9 control: the hook did not run"
+# core.fsmonitor: safe-git.sh never runs it; plain git status does (control).
+fm="$tmp/fsm.marker"; fsr="$tmp/fsmrepo"; newrepo "$fsr"
+printf '#!/bin/sh\ntouch "%s"\nexit 1\n' "$fm" > "$tmp/fsm.sh"; chmod +x "$tmp/fsm.sh"; git -C "$fsr" config core.fsmonitor "$tmp/fsm.sh"
+"$scripts/safe-git.sh" -C "$fsr" status --porcelain >/dev/null 2>&1 || true
+[ ! -e "$fm" ] && ok "safe-git.sh: git status does not run core.fsmonitor" || bad "safe-git fsmonitor ran"
+git -C "$fsr" status --porcelain >/dev/null 2>&1 || true
+[ -e "$fm" ] && ok "safe-git.sh: control: plain git status runs core.fsmonitor" || bad "fsmonitor control: did not run"
+# The exact arguments, through a fake git that prints them: ours come last before the
+# subcommand (so they win over a user -c), and commit gets --no-verify.
+mkdir -p "$tmp/fakegit"; printf '#!/bin/sh\nprintf "%%s\\n" "$@"\n' > "$tmp/fakegit/git"; chmod +x "$tmp/fakegit/git"
+sga=$(PATH="$tmp/fakegit:$PATH" "$scripts/safe-git.sh" -c core.hooksPath=x -C /r commit -m msg | tr '\n' ' ')
+[ "$sga" = "-c core.hooksPath=x -C /r -c core.hooksPath=/dev/null -c core.fsmonitor=false commit --no-verify -m msg " ] \
+  && ok "safe-git.sh: passes -c core.hooksPath=/dev/null -c core.fsmonitor=false last, and --no-verify to commit" || bad "safe-git args: $sga"
+sga=$(PATH="$tmp/fakegit:$PATH" "$scripts/safe-git.sh" -C /r status --porcelain | tr '\n' ' ')
+[ "$sga" = "-C /r -c core.hooksPath=/dev/null -c core.fsmonitor=false status --porcelain " ] \
+  && ok "safe-git.sh: other subcommands get no --no-verify" || bad "safe-git status args: $sga"
+
 # --- process group: nothing a check starts outlives run-checks.sh ---
 # The check leaves two background sleeps (one ignoring TERM) and exits. Both must be gone
 # when run-checks.sh returns, and when run-checks.sh itself is stopped with TERM.
@@ -595,6 +814,17 @@ if [ -s "$pgdir/t1" ] && ! alive "$(cat "$pgdir/t1")" && [ -z "$(pgrep -f 'sleep
   ok "process group: stopping run-checks.sh with TERM (exit $tcode) stops the whole check"
 else bad "process group TERM: t1 $(cat "$pgdir/t1" 2>/dev/null) still alive or sleep 302 left"; fi
 reap "$pgdir/t1"; pkill -f 'sleep 302' 2>/dev/null || true
+# SIGKILL cannot be trapped, so a watcher outside the checks' process group stops them
+# when run-checks.sh is gone: the check's sleep must be gone within 5 seconds.
+"$scripts/run-checks.sh" "$repo" bash -c 'sleep 305 & echo $! > "$1"; wait' _ "$pgdir/k1" > /dev/null 2>&1 & rc_pid=$!
+for _ in $(seq 1 100); do [ -s "$pgdir/k1" ] && break; sleep 0.1; done
+kill -KILL "$rc_pid" 2>/dev/null; wait "$rc_pid" 2>/dev/null || true
+gone=0; for _ in $(seq 1 50); do if [ -s "$pgdir/k1" ] && ! alive "$(cat "$pgdir/k1")"; then gone=1; break; fi; sleep 0.1; done
+[ "$gone" -eq 1 ] && ok "process group: after SIGKILL to run-checks.sh, the check's sleep is gone within 5 seconds" \
+  || bad "process group SIGKILL: sleep $(cat "$pgdir/k1" 2>/dev/null) still alive after 5 s"
+reap "$pgdir/k1"
+# The watcher also removes run-checks.sh's temp files (its EXIT trap never ran).
+for _ in $(seq 1 30); do [ -z "$(find "$scratch" -mindepth 1 -maxdepth 1)" ] && break; sleep 0.1; done
 
 # --- the no-checks script (SKILL.md step 3.4) ---
 # The exact script the skill writes when nothing can run, taken from SKILL.md itself.
@@ -609,6 +839,15 @@ set +e; out=$("$scripts/run-checks.sh" "$repo" bash "$tmp/nochecks.sh" 2>/dev/nu
 set +e; out=$("$scripts/verify-clean.sh" "$repo" work bash "$tmp/nochecks.sh" 2>/dev/null); code=$?; set -e
 [ "$code" -eq 1 ] && [ "$(field "$out" j.ok)" = false ] && [ "$(field "$out" j.exitCode)" = 2 ] \
   && ok "no-checks: verify-clean never reports it as passing" || bad "no-checks verify-clean (exit $code): $out"
+# Its needs-owner marker is keyed by the repository verify-clean was given (the worktree,
+# which record-round looks up), never by the throwaway clone.
+rm -rf "$SURROGENT_STATE_DIR"
+set +e; "$scripts/verify-clean.sh" "$repo" work bash "$tmp/nochecks.sh" >/dev/null 2>&1; set -e
+vkey=$(printf '%s' "$repo" | tr -c 'A-Za-z0-9._' '-')
+[ "$(head -n 1 "$SURROGENT_STATE_DIR/needs-owner-$vkey" 2>/dev/null)" = "no test command" ] \
+  && [ "$(find "$SURROGENT_STATE_DIR" -name 'needs-owner-*' | wc -l | tr -d ' ')" = 1 ] \
+  && ok "no-checks: verify-clean writes the needs-owner marker for the source repo, not the temp clone" \
+  || bad "verify-clean marker key: $(ls "$SURROGENT_STATE_DIR" 2>&1)"
 
 # --- verify-clean.sh ---
 set +e; out=$("$scripts/verify-clean.sh" "$repo" work test -f work.txt); code=$?; set -e
@@ -687,6 +926,28 @@ printf '{"score":6,"gatesPassed":false,"failed":[{"id":"checks-pass","pass":fals
 set +e; out=$("$scripts/record-round.sh" "$run" 1); code=$?; set -e
 [ "$code" -eq 1 ] && [ "$(decision)" = "stop/needs-owner" ] && ok "record-round: changed git hooks stop at once (needs owner)" \
   || bad "record-round changed hooks (exit $code): $out"
+
+# A needs-owner marker forces the stop whatever the grader wrote, even after a 10.
+rm -rf "$run"; mkdir -p "$run/rounds/1"
+printf '{"score":6,"gatesPassed":false,"failed":[{"id":"checks-pass","pass":false,"reason":"lint fails"}],"missing":[]}\n' \
+  > "$run/rounds/1/round-score.json"
+echo "checks changed git hooks — needs owner" > "$run/needs-owner"
+set +e; out=$("$scripts/record-round.sh" "$run" 1 2>/dev/null); code=$?; set -e
+[ "$code" -eq 1 ] && [ "$(decision)" = "stop/needs-owner" ] && ok "record-round: the run folder's needs-owner marker stops the run (grader said 'lint fails')" \
+  || bad "record-round marker (exit $code): $out"
+rm -rf "$run"; score 1 10 true; echo "checks changed git hooks — needs owner" > "$run/needs-owner"
+set +e; out=$("$scripts/record-round.sh" "$run" 1 2>/dev/null); code=$?; set -e
+[ "$code" -eq 1 ] && [ "$(decision)" = "stop/needs-owner" ] && ok "record-round: the marker wins over a 10 with gates passed" \
+  || bad "record-round marker over finish (exit $code): $out"
+# The fallback marker: run-checks.sh without SURROGENT_RUN_DIR (as the grader's
+# verify-clean runs it) keys it by the worktree; record-round finds it from <run>/worktree.
+rm -rf "$run"; score 1 6 false; newrepo "$run/worktree"
+mkdir -p "$run/worktree/.husky"; printf '#!/bin/sh\necho h\n' > "$run/worktree/.husky/pre-commit"; git -C "$run/worktree" config core.hooksPath .husky
+"$scripts/run-checks.sh" "$run/worktree" sh -c 'echo "echo x" >> .husky/pre-commit' >/dev/null 2>&1 || true
+set +e; out=$("$scripts/record-round.sh" "$run" 1 2>/dev/null); code=$?; set -e
+[ ! -e "$run/needs-owner" ] && [ "$code" -eq 1 ] && [ "$(decision)" = "stop/needs-owner" ] \
+  && ok "record-round: the state-folder marker that run-checks.sh wrote for <run>/worktree stops the run" \
+  || bad "record-round fallback marker (exit $code): $out; state: $(ls "$SURROGENT_STATE_DIR" 2>&1)"
 
 set +e; out=$("$scripts/record-round.sh" "$run" 9 2>&1); code=$?; set -e
 [ "$code" -eq 2 ] && ok "record-round: missing round-score exits 2" || bad "record-round missing (exit $code): $out"

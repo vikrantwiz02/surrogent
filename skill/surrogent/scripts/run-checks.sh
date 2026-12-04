@@ -6,9 +6,12 @@
 # changedTracked is empty when <dir> is not a git work tree.
 # Exits 0 when the command passed, 1 when it failed or was refused, 2 on bad usage.
 #
-# Three layers keep checks local. Layers 1 and 2 prevent accidents; only layer 3
-# enforces anything, and only for the listed credential files, the agent sockets
-# named below and (on macOS, without their environments; see below) other processes.
+# The rule this script keeps: code from the project (checks, test suites, hooks, package
+# scripts) runs only inside its sandbox, and nothing a check writes can make code run
+# outside the sandbox later. Writes are denied by default; the hooks fingerprint is only
+# a second line of defence.
+#
+# Three layers keep checks local. Layers 1 and 2 prevent accidents; layer 3 enforces.
 #
 # 1. Tripwire (advisory). The script a shell will execute is scanned before anything
 #    runs: the file argument of bash/sh/zsh/dash/ksh (as in "bash checks.sh"), or the
@@ -36,51 +39,74 @@
 #    HOME is a fresh temp folder, so tools that look for logins under $HOME
 #    (~/.config/gh, ~/.npmrc, ~/.pypirc, ~/.aws, ~/.netrc, ...) do not find them.
 #    That is not a boundary: a check can still read the real home by absolute path,
-#    which is what layer 3 is for. To keep toolchains working, credential-free caches
-#    and installs under the real home are passed by path when they exist and are not
-#    already set: PNPM_HOME, NVM_DIR, RUSTUP_HOME, PYENV_ROOT, GOPATH and the npm
-#    cache. CARGO_HOME is not passed, because it holds cargo's registry token; cargo
-#    downloads crates again instead. SURROGENT_CHECKS_REAL_HOME=1 keeps the real HOME
-#    for a toolchain that cannot cope. Credentials in the environment are still
-#    removed, but every login file under the real HOME that layer 3 does not cover
-#    (all of them where there is no sandbox) is then found by the usual tools.
+#    which is what layer 3 is for. Toolchains installed under the real home are passed
+#    by path when they exist and are not already set: NVM_DIR, RUSTUP_HOME and
+#    PYENV_ROOT, which are only read. Caches and stores that need writing (the npm
+#    cache, the pnpm store, GOPATH, GOMODCACHE, GOCACHE, CARGO_HOME) stay in the temp
+#    HOME, because the real home is not writable (layer 3): PNPM_HOME, GOPATH,
+#    GOMODCACHE and GOCACHE are not passed in this mode, and those tools download into
+#    the temp HOME again. SURROGENT_CHECKS_REAL_HOME=1 keeps the real HOME for a
+#    toolchain that cannot cope. Credentials in the environment are still removed, but
+#    every login file under the real HOME that layer 3 does not cover (all of them
+#    where there is no sandbox) is then found by the usual tools.
 #
-# 3. Credential-path sandbox. The command cannot read, write or connect to (sockets)
-#    the paths in the cred_paths registry below, under the real home
-#    ($SURROGENT_REAL_HOME, else $HOME; the override exists for tests): ~/.ssh,
-#    ~/.gnupg, ~/.aws, ~/.azure, ~/.kube, gh/glab/gcloud/op/hub config, keyrings,
-#    pass, the keychain, npm/yarn/pypi/cargo/docker/podman/terraform tokens,
-#    .netrc and git credential files. A listed path that is a symlink, or sits under
-#    a symlinked folder, is also denied at its resolved target, as is the target of
-#    any symlink up to two levels inside a listed folder.
-#    - macOS: sandbox-exec with a profile that allows everything else. The home,
-#      resolved targets, ancestors and agent socket are passed with -D, never spliced
-#      into the profile text. The profile also denies:
-#        * renaming or replacing any folder above a protected path or a socket
-#          folder, up to and including the home (file-write-unlink and
-#          file-write-create on each existing ancestor), so "mv ~/.docker ~/.d2"
-#          cannot move a credential out from under its deny. A missing ancestor gets
-#          only the file-write-unlink deny: ~/.cargo or ~/.config can still be
-#          created, but once created they cannot be moved away either. Other files
-#          and folders can still be created and renamed;
+# 3. Sandbox. macOS: sandbox-exec. Linux: bwrap when installed (partial; see below).
+#    Writes are denied by default. The command may write only:
+#      - the work tree: <dir> and its git toplevel, but never the git dir, the common
+#        dir or the worktree's .git gitfile;
+#      - temp: $TMPDIR, the temp HOME, /tmp (/private/tmp) and, on macOS, this user's
+#        /private/var/folders/<xx>/<yyy> (temp and cache folders);
+#      - /dev/null, /dev/zero, /dev/tty, /dev/ttys*, /dev/fd/*, /dev/ptmx,
+#        /dev/random, /dev/urandom and /dev/dtracehelper;
+#      - with SURROGENT_CHECKS_REAL_HOME=1 only, these caches under the real home:
+#        ~/.cache, ~/.npm, ~/Library/Caches, ~/Library/pnpm/store,
+#        ~/.local/share/pnpm/store, ~/.pnpm-store, ~/.cargo/registry, ~/.cargo/git,
+#        ~/go/pkg, ~/.gradle/caches, ~/.m2/repository, ~/.rustup/tmp,
+#        ~/.bun/install/cache and ~/.yarn/berry/cache (a missing one, and the missing
+#        folders above it, can be created). The pnpm entries are the store only: the
+#        rest of PNPM_HOME holds the global commands on PATH. Never writable even
+#        there: npx's and pnpm dlx's package caches, corepack's package managers
+#        (~/.cache/node/corepack) and pre-commit's environments (~/.cache/pre-commit),
+#        because the owner's own commands later run what is in them.
+#    Never writable, in any mode, even inside an allowed folder: shell startup files
+#    (~/.zshrc, ~/.zshenv, ~/.zprofile, ~/.zlogin, ~/.bashrc, ~/.bash_profile,
+#    ~/.profile and similar, ~/.config/fish), ~/.gitconfig, ~/.config/git,
+#    ~/Library/LaunchAgents, every bin folder (each folder on PATH that is not inside
+#    the work tree, ~/bin, ~/.local/bin, ~/.cargo/bin, ~/go/bin, ~/.bun/bin and
+#    similar, /usr/local/bin, /opt/homebrew/bin), the run folder ($SURROGENT_RUN_DIR,
+#    except the work tree inside it), the needs-owner marker and the state folder.
+#    Rule order matters, and was established by experiment on macOS 27 (see the
+#    profile below). SURROGENT_CHECKS_TEST_TMPDIR_ONLY=1 narrows temp to $TMPDIR
+#    alone (it only takes permissions away; the tests use it to put a fake home
+#    outside every writable folder).
+#    The command also cannot read, write or connect to (sockets) the paths in the
+#    cred_paths registry below, under the real home ($SURROGENT_REAL_HOME, else $HOME;
+#    the override exists for tests): ~/.ssh, ~/.gnupg, ~/.aws, ~/.azure, ~/.kube,
+#    gh/glab/gcloud/op/hub config, keyrings, pass, the keychain,
+#    npm/yarn/pypi/cargo/docker/podman/terraform tokens, .netrc and git credential
+#    files. A listed path that is a symlink, or sits under a symlinked folder, is also
+#    denied at its resolved target, as is the target of any symlink up to two levels
+#    inside a listed folder.
+#    - macOS: sandbox-exec. Every path is passed with -D, never spliced into the
+#      profile text. The profile also denies:
+#        * renaming or replacing any folder above a protected path, a socket folder,
+#          the git dir or the work tree, up to and including the home
+#          (file-write-unlink and file-write-create on each existing ancestor), so
+#          "mv ~/.docker ~/.d2" cannot move a credential out from under its deny. A
+#          missing ancestor gets only the file-write-unlink deny: it can be created,
+#          but once created it cannot be moved away either;
 #        * in the socket folders: connecting to unix sockets, and creating, removing,
 #          renaming or hard-linking anything (file-write-create, file-write-unlink,
 #          file-link), so a socket cannot be moved or linked out of the folder and
 #          then connected to. The socket folders are ~/Library/Group Containers and
 #          ~/Library/Containers (1Password, Secretive and other app agents),
 #          ~/.1password, ~/.gnupg (gpg-agent), and the Docker-type daemons
-#          ~/.docker/run, ~/.colima, ~/.orbstack and ~/.rd, plus /var/run/docker.sock.
-#          A container daemon would let a check mount the home and read everything,
-#          so checks cannot use Docker. Other daemon sockets (for example a Podman
-#          machine socket under TMPDIR) are not covered;
+#          ~/.docker/run, ~/.colima, ~/.orbstack, ~/.rd and ~/.lima, plus
+#          /var/run/docker.sock. A container daemon would let a check mount the home
+#          and read everything, so checks cannot use Docker. Other daemon sockets (for
+#          example a Podman machine socket under TMPDIR) are not covered;
 #        * connecting to SSH agents: the parent's $SSH_AUTH_SOCK (and its resolved
 #          target) and the per-user launchd socket folders /private/tmp/com.apple.launchd.*;
-#        * writing the repository's git hooks/, info/ and config files (in the git
-#          common dir, so also for a worktree), or renaming that dir or any folder
-#          above it. The hooks git would run (common hooks/ and any core.hooksPath
-#          folder, which may be in the work tree) are also fingerprinted before and
-#          after the command; a change fails the run with "checks changed git hooks
-#          — needs owner" on every platform, sandbox or not;
 #        * process inspection of anything but the command itself and its direct
 #          children (process-info*: pid info, executable paths, open files);
 #        * mach-lookup of com.apple.SecurityServer, so the keychain cannot be queried.
@@ -95,30 +121,65 @@
 #      warns on stderr (variable names only, never values) when its own inherited
 #      environment holds credential variables (every exported name that the
 #      credential scrub removes, plus any name containing API_KEY, TOKEN, SECRET,
-#      PASSWORD or CREDENTIAL or ending in _KEY; paths such as SSH_AUTH_SOCK are not
-#      counted), and SURROGENT_REQUIRE_CLEAN_PARENT_ENV=1
+#      PASSWORD or CREDENTIAL or ending in _KEY; paths such as SSH_AUTH_SOCK, and
+#      non-secret names such as AWS_REGION, AWS_DEFAULT_REGION, AWS_PROFILE,
+#      AWS_SDK_LOAD_CONFIG, TOKENIZERS_PARALLELISM, *_USERNAME, *_USER, *_TOKEN_URL,
+#      *_KEY_ID and *_ENDPOINT, are not counted; AWS_ACCESS_KEY_ID is, as half of a
+#      key pair), and SURROGENT_REQUIRE_CLEAN_PARENT_ENV=1
 #      turns that warning into a refusal (ok false, exitCode 126). The fix is to keep
 #      keys out of the environment: see the README, "Keep your API key out of the
 #      environment". Do not put secrets in command-line arguments either.
-#    - Linux: bwrap when installed, binding the whole filesystem, masking those paths
-#      at their resolved locations (folders with tmpfs, files and the agent socket
-#      with /dev/null), in new pid and IPC namespaces with a fresh /proc, so other
-#      processes, and their environments, are invisible. Mounts move with a renamed
-#      folder, so renaming an ancestor does not unmask anything. The per-user runtime
-#      folder ($XDG_RUNTIME_DIR, else /run/user/<uid>) is replaced by an empty tmpfs:
-#      it holds the gpg-agent, gnome-keyring and gcr sockets, the session D-Bus (and
-#      with it the Secret Service), podman's auth.json and rootless docker's socket,
-#      none of which a local check needs. If the checks folder or TMPDIR lies inside
-#      it, only gnupg, keyring, gcr, bus, *agent*, containers, docker.sock and podman
-#      in it are masked instead. OpenSSH agent folders /tmp/ssh-* owned by the user
-#      are masked too. Without bwrap, or where bwrap cannot start, a one-line
-#      warning is printed and the checks run without it; then, as when no pid
-#      namespace can be made, other processes' environments (/proc/<pid>/environ)
-#      are readable and the credential-variable warning above applies too.
+#    - Linux: bwrap when installed: the whole filesystem read-only (--ro-bind / /),
+#      /dev as a device bind, writable binds for the same allowlist (a cache must
+#      already exist to be bound), read-only binds again for the git dirs, the run
+#      folder and the state folder (where they exist) and the existing bin folders,
+#      startup files and other never-writable paths inside an allowed folder. The
+#      credential paths are masked at their resolved locations (folders with tmpfs,
+#      files and the agent socket with /dev/null), in new pid and IPC namespaces
+#      with a fresh /proc, so other processes, and their environments, are
+#      invisible. Mounts move with a renamed folder, so renaming an ancestor does not
+#      unmask anything. The per-user runtime folder ($XDG_RUNTIME_DIR, else
+#      /run/user/<uid>) is replaced by an empty tmpfs: it holds the gpg-agent,
+#      gnome-keyring and gcr sockets, the session D-Bus (and with it the Secret
+#      Service), podman's auth.json and rootless docker's socket, none of which a
+#      local check needs. If the checks folder or TMPDIR lies inside it, only gnupg,
+#      keyring, gcr, bus, *agent*, containers, docker.sock and podman in it are
+#      masked instead. OpenSSH agent folders /tmp/ssh-* owned by the user are masked
+#      too. Without bwrap, or where bwrap cannot start, a one-line warning is printed
+#      and the checks run without it; then, as when no pid namespace can be made,
+#      other processes' environments (/proc/<pid>/environ) are readable and the
+#      credential-variable warning above applies too.
 #      Not tested here: the development machine has no bwrap.
 #    - SURROGENT_CHECKS_NO_SANDBOX=1 turns layer 3 off, with a warning.
 #    The command is started through env -i, so neither the sandbox wrapper nor
 #    anything it runs inherits the parent's environment.
+#
+# Git. Every git command this script runs itself (outside the sandbox) has
+# core.fsmonitor off, and status and hash-object also run with core.hooksPath=/dev/null,
+# GIT_CONFIG_GLOBAL=/dev/null and GIT_CONFIG_NOSYSTEM=1, so a planted fsmonitor, hook or
+# filter never runs here. (rev-parse and config --get, which run no hook, fsmonitor or
+# filter, keep the normal config: they must see the real core.hooksPath and
+# safe.directory.) Before the command, the absolute git dir, common dir (real paths) and
+# hooks path (git rev-parse --git-path hooks) are recorded; afterwards they are resolved
+# again before any other git command runs. If any differs, or the hooks fingerprint (the
+# core.hooksPath setting and the content of the common hooks/ folder and the hooks path,
+# which may be in the work tree, such as .husky) differs, the run fails with
+# "checks changed git hooks — needs owner", on every platform, sandbox or not.
+#
+# Needs-owner marker. When the run fails with "checks changed git hooks — needs owner",
+# or the command is the no-checks script (exit 2, last line "no test command"), this
+# script (outside the sandbox) writes a marker file whose first line is that reason:
+# $SURROGENT_RUN_DIR/needs-owner when SURROGENT_RUN_DIR is set, else
+# <state>/needs-owner-<key>, where <state> is $SURROGENT_STATE_DIR (default
+# ~/.surrogent/state) and <key> is the real path of $SURROGENT_MARKER_REPO (default: the
+# git toplevel of <dir>, else <dir>) with every character outside A-Za-z0-9._ replaced
+# by "-". record-round.sh and `surrogent-brain next` stop the run for the owner when it
+# exists. Checks cannot write or remove it (layer 3). Only the owner deletes it.
+#
+# Stopping. The command runs in a process group of its own; when it ends, on exit and on
+# INT/TERM, the whole group is stopped (TERM, then KILL). A watcher outside that group
+# checks every second that this script is still alive; if it was killed (SIGKILL cannot
+# be trapped), the watcher stops the group the same way and removes the temp files.
 #
 # Network access itself is not blocked by any layer; full network isolation is left
 # to the app's sandbox.
@@ -129,6 +190,10 @@ if [ $# -lt 2 ] || [ ! -d "$1" ]; then
   exit 2
 fi
 dir=$1; shift
+work=$(cd "$dir" && pwd -P)
+real_home=${HOME:-}
+real_mode=0   # 1 with SURROGENT_CHECKS_REAL_HOME=1: the checks keep the real HOME
+if [ "${SURROGENT_CHECKS_REAL_HOME:-}" = "1" ] && [ -n "$real_home" ]; then real_mode=1; fi
 
 log=$(mktemp)
 fakehome=""
@@ -136,9 +201,14 @@ fakehome=""
 # stops that whole group, background processes a check left behind included: TERM,
 # then KILL for anything still there. It runs when the command ends, on exit and on
 # INT/TERM. A process that starts its own session (setsid) leaves the group and is
-# not reached.
-pgid=""
+# not reached. It also stops the watcher, which handles the case where this script is
+# killed with SIGKILL and none of this runs.
+pgid=""; watcher=""
 killgroup() {
+  if [ -n "$watcher" ]; then
+    kill -KILL -- "-$watcher" 2>/dev/null || kill -KILL "$watcher" 2>/dev/null
+    watcher=""
+  fi
   [ -n "$pgid" ] || return 0
   local g=$pgid; pgid=""
   kill -TERM -- "-$g" 2>/dev/null || return 0
@@ -146,7 +216,8 @@ killgroup() {
   kill -KILL -- "-$g" 2>/dev/null
   return 0
 }
-trap 'killgroup; rm -f "$log" "$log.tail"; [ -n "$fakehome" ] && rm -rf "$fakehome"' EXIT
+cleanup_files() { rm -f "$log" "$log.tail" "$log.npmrc"; if [ -n "$fakehome" ]; then rm -rf "$fakehome"; fi; }
+trap 'killgroup; cleanup_files' EXIT
 trap 'exit 130' INT TERM
 
 # emit <exit code> <changed files, one per line>: prints the JSON line from $log.
@@ -246,10 +317,11 @@ envargs=()
 for name in "${keep[@]}"; do
   case "$name" in ''|*[!A-Za-z0-9_]*) continue ;; esac
   denied "$name" && continue
+  # With the temp HOME, caches and stores that need writing stay in it (the real home
+  # is not writable), so the locations that would point them elsewhere are not passed.
+  if [ "$real_mode" -eq 0 ]; then case "$name" in PNPM_HOME|GOPATH|GOMODCACHE|GOCACHE) continue ;; esac; fi
   if [ -n "${!name+x}" ]; then envargs+=("$name=${!name}"); fi
 done
-
-real_home=${HOME:-}
 
 # --- credential-path sandbox (layer 3) ---
 # The credential registry, relative to the real home: one entry per line, folders end
@@ -304,44 +376,83 @@ if [ -n "$sandbox_home" ]; then
     fi
   done
 fi
-# --- git: hooks, config and info the checks must not change ---
-# A hook (or a core.hooksPath setting) planted by a check would run outside every
-# sandbox the next time the agent commits. The git common dir (the main .git, also for
-# a worktree) is resolved here, outside the sandbox, as an absolute real path; its
-# hooks/ and info/ folders and its config files are made unwritable for the checks
-# (layer 3), and the hooks git would run are fingerprinted before and after (below).
-# Entries are "d:<folder>" or "f:<file>"; only ever passed as parameters.
-is_git=0; git_common=""; git_dir=""
-git_protect=()
-if git -C "$dir" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+
+# canon <absolute path>: sets CANON to the path with the part that exists resolved (it
+# need not exist). realpath runs only when a component on the way is a symlink.
+canon_known=$'\n'   # folders known to be resolved already (the homes)
+canon() {
+  local p=$1 rest="" q r
+  while [ -n "$p" ] && [ ! -e "$p" ]; do rest="/${p##*/}$rest"; p=${p%/*}; done
+  CANON="$p$rest"
+  [ -n "$p" ] || return 0
+  q=$p
+  while [ -n "$q" ]; do
+    case "$canon_known" in *$'\n'"$q"$'\n'*) return 0 ;; esac
+    [ -L "$q" ] && break
+    q=${q%/*}
+  done
+  [ -n "$q" ] || return 0
+  r=$(resolve "$p" 2>/dev/null) || r=""
+  [ -n "$r" ] && [ "$r" != / ] && CANON="$r$rest"
+  return 0
+}
+# inside <path> <folder>: true when path is the folder or lies under it.
+inside() { case "$1/" in "$2"/*) return 0 ;; esac; return 1; }
+
+# --- git: the git dir, the common dir and the .git gitfile are read-only to checks ---
+# A hook, a core.hooksPath or a core.fsmonitor planted by a check, or a redirect of git
+# to a copied git dir (through the worktree's .git gitfile or .git/commondir), would make
+# code run outside every sandbox: in this script's own git status below, or the next
+# time anything runs git here. So the whole git dir, common dir and gitfile are
+# unwritable (layer 3), where git looks is resolved again after the command, and the
+# hooks are fingerprinted (a second line of defence).
+# gread: rev-parse and config --get only; they run no hook, fsmonitor or filter, and
+# must see the real core.hooksPath (repository and global) and safe.directory.
+gread() { git -c core.fsmonitor=false "$@"; }
+# gsafe: every other git command here; nothing from any config file can run.
+gsafe() { GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -c core.fsmonitor=false -c core.hooksPath=/dev/null "$@"; }
+# git_where: the absolute real git dir, the common dir and the hooks path git would use,
+# one per line; fails when they cannot be resolved.
+git_where() {
+  (cd "$dir" 2>/dev/null || exit 1
+   g=$(gread rev-parse --absolute-git-dir 2>/dev/null) && g=$(cd "$g" 2>/dev/null && pwd -P) || exit 1
+   c=$(gread rev-parse --git-common-dir 2>/dev/null) && c=$(cd "$c" 2>/dev/null && pwd -P) || exit 1
+   h=$(gread rev-parse --git-path hooks 2>/dev/null) || exit 1
+   case "$h" in /*) ;; *) h="$PWD/$h" ;; esac
+   printf '%s\n%s\n%s\n' "$g" "$c" "$h")
+}
+is_git=0; git_common=""; git_dir=""; git_top=""; git_hooks=""; where_before=""
+git_protect=()   # folders and files checks must never write (subpath denies)
+if gread -C "$dir" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   is_git=1
-  git_abs() { (cd "$dir" && g=$(git rev-parse "$1" 2>/dev/null) && cd "$g" 2>/dev/null && pwd -P); }
-  git_common=$(git_abs --git-common-dir) || git_common=""
-  git_dir=$(git_abs --git-dir) || git_dir=""
-  if [ -n "$git_common" ]; then
-    git_protect+=("d:$git_common/hooks" "d:$git_common/info" "f:$git_common/config" "f:$git_common/config.lock"
-      "f:$git_common/config.worktree" "f:$git_common/config.worktree.lock")
+  where_before=$(git_where) || where_before="unresolved"
+  if [ "$where_before" != unresolved ]; then
+    { IFS= read -r git_dir; IFS= read -r git_common; IFS= read -r git_hooks; } <<< "$where_before"
   fi
-  if [ -n "$git_dir" ] && [ "$git_dir" != "$git_common" ]; then
-    git_protect+=("f:$git_dir/config.worktree" "f:$git_dir/config.worktree.lock")
-  fi
+  git_top=$(cd "$dir" && t=$(gread rev-parse --show-toplevel 2>/dev/null) && cd "$t" 2>/dev/null && pwd -P) || git_top=""
+  [ -n "$git_dir" ] && git_protect+=("$git_dir")
+  [ -n "$git_common" ] && [ "$git_common" != "$git_dir" ] && git_protect+=("$git_common")
+  [ -n "$git_top" ] && git_protect+=("$git_top/.git")
+  # A new .git in <dir> itself (a subfolder of the repo) would redirect git -C <dir>.
+  [ "$work" != "$git_top" ] && git_protect+=("$work/.git")
 fi
-# hooks_fingerprint: the core.hooksPath setting and, for the common dir's hooks/ and the
-# folder core.hooksPath names (which may be inside the work tree, such as .husky), every
-# entry's name, type, executable bit, link target and content hash. Names only of files,
-# never their contents, are printed.
+# hooks_fingerprint: the core.hooksPath setting and, for the common dir's hooks/, the
+# hooks path git resolves and the folder core.hooksPath names (which may be inside the
+# work tree, such as .husky), every entry's name, type, executable bit, link target and
+# content hash. Names only of files, never their contents, are printed.
 hooks_fingerprint() {
   [ "$is_git" -eq 1 ] || return 0
   local hp top d f list
-  hp=$(git -C "$dir" config --get core.hooksPath 2>/dev/null) || hp=""
+  hp=$(gread -C "$dir" config --get core.hooksPath 2>/dev/null) || hp=""
   printf 'core.hooksPath=%s\n' "$hp"
   set --
   [ -n "$git_common" ] && set -- "$git_common/hooks"
+  [ -n "$git_hooks" ] && set -- "$@" "$git_hooks"
   if [ -n "$hp" ]; then
     case "$hp" in
       \~/*) hp="$real_home/${hp#\~/}" ;;
       /*) ;;
-      *) top=$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null) && hp="$top/$hp" ;;
+      *) top=$(gread -C "$dir" rev-parse --show-toplevel 2>/dev/null) && hp="$top/$hp" ;;
     esac
     set -- "$@" "$hp"
   fi
@@ -358,22 +469,115 @@ hooks_fingerprint() {
     done <<< "$list"
     # Content hashes in one call, without filters (no attribute or config driver runs).
     while IFS= read -r f; do [ -f "$f" ] && printf '%s\n' "$f"; done <<< "$list" \
-      | git -C "$dir" hash-object --no-filters --stdin-paths 2>/dev/null
+      | gsafe -C "$dir" hash-object --no-filters --stdin-paths 2>/dev/null
   done
   return 0
 }
 
+# --- needs-owner marker (see the header) ---
+run_dir=""
+if [ -n "${SURROGENT_RUN_DIR:-}" ] && [ -d "$SURROGENT_RUN_DIR" ]; then run_dir=$(cd "$SURROGENT_RUN_DIR" && pwd -P); fi
+state_dir=${SURROGENT_STATE_DIR:-}
+if [ -z "$state_dir" ] && [ -n "$real_home" ]; then state_dir="$real_home/.surrogent/state"; fi
+if [ -n "$state_dir" ]; then canon "$state_dir"; state_dir=$CANON; fi
+marker=""
+if [ -n "$run_dir" ]; then
+  marker="$run_dir/needs-owner"
+elif [ -n "$state_dir" ]; then
+  key_src=${SURROGENT_MARKER_REPO:-${git_top:-$work}}
+  [ -d "$key_src" ] && key_src=$(cd "$key_src" && pwd -P)
+  marker="$state_dir/needs-owner-$(printf '%s' "$key_src" | tr -c 'A-Za-z0-9._' '-')"
+fi
+# needs_owner <reason> <detail>: writes the marker, reason on the first line.
+needs_owner() {
+  [ -n "$marker" ] || return 0
+  if mkdir -p "$(dirname "$marker")" 2>/dev/null && printf '%s\n%s\n' "$1" "$2" > "$marker" 2>/dev/null; then
+    echo "run-checks.sh: needs-owner marker written: $marker (only the owner deletes it)" >&2
+  else
+    warn "could not write the needs-owner marker $marker"
+  fi
+}
+
+# --- the temp HOME, made now so the sandbox can allow it ---
+if [ "$real_mode" -eq 0 ]; then fakehome=$(mktemp -d) && fakehome=$(cd "$fakehome" && pwd -P); fi
+
+# --- writes: the allowlist and what is never writable (layer 3) ---
+# Only paths, never profile text.
+tmp_dirs=()
+if [ -n "${TMPDIR:-}" ] && [ -d "$TMPDIR" ]; then tmp_dirs+=("$(cd "$TMPDIR" && pwd -P)"); fi
+[ -n "$fakehome" ] && tmp_dirs+=("$fakehome")
+if [ "${SURROGENT_CHECKS_TEST_TMPDIR_ONLY:-}" != "1" ]; then
+  canon /tmp; tmp_dirs+=("$CANON")
+  if [ "$(uname -s)" = Darwin ]; then
+    ut=$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null) && [ -d "$ut" ] && ut=$(cd "$ut" && pwd -P) && tmp_dirs+=("$(dirname "$ut")")
+  else
+    canon /var/tmp; tmp_dirs+=("$CANON")
+  fi
+fi
+work_dirs=("$work")
+[ -n "$git_top" ] && [ "$git_top" != "$work" ] && work_dirs+=("$git_top")
+# Real-HOME mode only: the cache allowlist. Missing folders between the home and a cache
+# may be created (literal allow on each), nothing else in them.
+cache_rel=(.cache .npm Library/Caches Library/pnpm/store .local/share/pnpm/store .pnpm-store .cargo/registry .cargo/git
+  go/pkg .gradle/caches .m2/repository .rustup/tmp .bun/install/cache .yarn/berry/cache)
+cache_dirs=(); cache_anc=()
+if [ "$real_mode" -eq 1 ] && [ -d "$real_home" ]; then
+  rh=$(cd "$real_home" && pwd -P); canon_known+="$rh"$'\n'
+  for c in "${cache_rel[@]}"; do
+    canon "$rh/$c"; cache_dirs+=("$CANON")
+    a=$(dirname "$rh/$c")
+    while [ "${#a}" -gt "${#rh}" ]; do if [ ! -e "$a" ]; then canon "$a"; cache_anc+=("$CANON"); fi; a=${a%/*}; done
+  done
+fi
+# Never writable, even inside an allowed folder, relative to each home (the sandbox's
+# real home and $HOME, when they differ).
+never_rel=(.zshrc .zshenv .zprofile .zlogin .zlogout .bashrc .bash_profile .bash_login .bash_logout .profile
+  .kshrc .mkshrc .cshrc .tcshrc .login .logout .inputrc .config/fish .config/nushell .config/powershell
+  .gitconfig .config/git Library/LaunchAgents
+  .npm/_npx .cache/node/corepack .cache/pre-commit Library/Caches/pnpm/dlx .cache/pnpm/dlx)
+bin_rel=(bin .local/bin .cargo/bin go/bin .bun/bin .deno/bin .volta/bin .npm-global/bin .yarn/bin .pyenv/shims
+  .pyenv/bin .rbenv/shims .nodenv/shims .asdf/shims)
+never=(); bins=()
+homes=()
+for h in "${SURROGENT_REAL_HOME:-}" "$real_home"; do
+  [ -n "$h" ] && [ -d "$h" ] || continue
+  h=$(cd "$h" && pwd -P)
+  case " ${homes[*]-} " in *" $h "*) continue ;; esac
+  homes+=("$h"); canon_known+="$h"$'\n'
+  for n in "${never_rel[@]}"; do canon "$h/$n"; never+=("$CANON"); done
+  for b in "${bin_rel[@]}"; do canon "$h/$b"; bins+=("$CANON"); done
+done
+for b in /usr/local/bin /usr/local/sbin /opt/homebrew/bin /opt/homebrew/sbin /opt/local/bin /opt/local/sbin; do canon "$b"; bins+=("$CANON"); done
+IFS=: read -r -a path_dirs <<< "${PATH:-}"
+for b in ${path_dirs[@]+"${path_dirs[@]}"}; do
+  case "$b" in /*) if [ -d "$b" ]; then canon "${b%/}"; bins+=("$CANON"); fi ;; esac
+done
+# A bin folder inside the work tree is the project's own (node_modules/.bin), and one
+# that holds the work tree, a temp folder or the temp HOME cannot be denied without
+# denying those; both are skipped. One that holds an allowed cache (PNPM_HOME holds the
+# pnpm store) is denied before the cache allow (bins_outer); every other one after it.
+bins_outer=(); bins_plain=()
+for b in ${bins[@]+"${bins[@]}"}; do
+  [ -n "$b" ] && [ "$b" != / ] || continue
+  skip=0
+  for w in "${work_dirs[@]}"; do inside "$b" "$w" && skip=1; done
+  for w in "${work_dirs[@]}" ${tmp_dirs[@]+"${tmp_dirs[@]}"}; do inside "$w" "$b" && skip=1; done
+  [ "$skip" -eq 0 ] || continue
+  outer=0
+  for c in ${cache_dirs[@]+"${cache_dirs[@]}"}; do inside "$c" "$b" && outer=1; done
+  if [ "$outer" -eq 1 ]; then bins_outer+=("$b"); else bins_plain+=("$b"); fi
+done
+
 # Socket folders, relative to the real home: agent and container-daemon sockets live
 # here. The sandbox denies connecting to anything under them and creating, removing,
 # renaming or hard-linking anything in them (see layer 3 above).
-sock_dirs=("Library/Group Containers" "Library/Containers" .1password .gnupg .docker/run .colima .orbstack .rd)
+sock_dirs=("Library/Group Containers" "Library/Containers" .1password .gnupg .docker/run .colima .orbstack .rd .lima)
 # Ancestors: renaming a folder above a protected path would move the credential out
 # from under its deny (mv ~/.docker ~/.d2). Every existing folder between the home and
 # each registry entry or socket folder, the home itself, and every folder above a
 # resolved target (up to, not including, /) gets a rename and replace deny. A folder
-# that does not exist yet gets only the rename (file-write-unlink) deny: a deny on
-# creating it would stop a toolchain making it (mkdir ~/.cargo with
-# SURROGENT_CHECKS_REAL_HOME=1), but once made it still cannot be moved away.
+# that does not exist yet gets only the rename (file-write-unlink) deny: it can be
+# created, but once made it still cannot be moved away.
 # Only paths, never profile text.
 ancestors=()          # existing: no rename, no replace
 missing_ancestors=()  # not there yet: may be created, never renamed
@@ -394,9 +598,10 @@ if [ -n "$sandbox_home" ]; then
     while [ "$a" != / ] && [ "$a" != . ]; do add_ancestor "$a"; a=$(dirname "$a"); done
   done
 fi
-# The git common dir and the worktree's git dir themselves, and every folder above
-# them: "mv .git .g; edit .g/hooks; mv .g .git" must fail at the first step.
-for a in "$git_common" "$git_dir"; do
+# The git dir, the common dir and the work tree themselves, and every folder above
+# them: "mv .git .g; edit .g/hooks; mv .g .git" and "mv <worktree> x; make a new one
+# with another .git" must fail at the first step.
+for a in "$git_common" "$git_dir" "$git_top"; do
   while [ -n "$a" ] && [ "$a" != / ] && [ "$a" != . ]; do add_ancestor "$a"; a=$(dirname "$a"); done
 done
 # The parent's SSH agent socket, for the sandbox to block (the variable itself is
@@ -408,17 +613,64 @@ if [ -n "${SSH_AUTH_SOCK:-}" ]; then
 fi
 
 if [ "${SURROGENT_CHECKS_NO_SANDBOX:-}" = "1" ]; then
-  warn "SURROGENT_CHECKS_NO_SANDBOX=1: checks can read credential files under $sandbox_home"
+  warn "SURROGENT_CHECKS_NO_SANDBOX=1: checks can read credential files under $sandbox_home and write anywhere you can"
 elif [ -z "$sandbox_home" ]; then
-  warn "no home folder known; checks run without the credential-path sandbox"
+  warn "no home folder known; checks run without the sandbox"
 elif [ "$(uname -s)" = Darwin ]; then
   if [ -x /usr/bin/sandbox-exec ]; then
-    # The profile text is built only from the constant names above and parameter
-    # names; the home, resolved targets and agent socket arrive as -D parameters.
+    # The profile text is built only from constant names and parameter names; every
+    # path arrives as a -D parameter.
+    #
+    # Rule precedence, established by experiment with sandbox-exec on macOS 27 (the
+    # report of the security wave has the probes):
+    #   1. A rule that names a specific operation (file-write-create, file-write-unlink,
+    #      file-link) wins over a rule that names the file-write* wildcard, whatever
+    #      their order: "(deny file-write-create B)" then "(allow file-write* A)" still
+    #      denies creating in B, and "(allow file-write-create A)" then
+    #      "(deny file-write* B)" still allows it. So the ancestor and socket-folder
+    #      denies below hold against the allows, and no specific-operation allow is
+    #      ever used here.
+    #   2. Between rules for the same operation that both have a filter, the last
+    #      match wins: deny-all, allow A, deny A/B, allow A/B/C leaves A and A/B/C
+    #      writable and A/B not.
+    #   3. A rule without a filter is only the fallback: "(allow file-write* A)" then
+    #      "(deny file-write*)" still allows A.
+    # Hence the order: deny every write (fallback), allow devices and temp, deny the run
+    # folder, allow the work tree, deny bin folders that hold a cache, allow the caches,
+    # then deny everything that must never be written. Every write rule uses
+    # file-write*, which covers creating, writing, removing, renaming (both ends), hard
+    # links, clones, chmod, utimes, xattrs, fifos and socket files (all probed).
     params=(-D "REAL_HOME=$sandbox_home")
+    i=0
+    pp() { # pp <prefix> <subpath|literal> <path>...: adds parameters, prints the filters
+      local pre=$1 kind=$2 out="" p; shift 2
+      for p in "$@"; do
+        params+=(-D "${pre}_$i=$p"); out+=$'\n  ('"$kind"' (param "'"${pre}_$i"'"))'; i=$((i + 1))
+      done
+      filters=$out
+    }
     profile='(version 1)
 (allow default)
-(deny file-read* file-write* network-outbound'
+(deny file-write*)
+(allow file-write*
+  (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty") (literal "/dev/ptmx")
+  (literal "/dev/random") (literal "/dev/urandom") (literal "/dev/dtracehelper")
+  (regex #"^/dev/fd/") (regex #"^/dev/ttys[0-9]+$")'
+    pp TMP subpath ${tmp_dirs[@]+"${tmp_dirs[@]}"}; profile+="$filters)"
+    if [ -n "$run_dir" ]; then pp RUN subpath "$run_dir"; profile+=$'\n(deny file-write*'"$filters)"; fi
+    pp WORK subpath "${work_dirs[@]}"; profile+=$'\n(allow file-write*'"$filters)"
+    if [ ${#bins_outer[@]} -gt 0 ]; then pp OBIN subpath "${bins_outer[@]}"; profile+=$'\n(deny file-write*'"$filters)"; fi
+    if [ ${#cache_dirs[@]} -gt 0 ]; then
+      pp CACHE subpath "${cache_dirs[@]}"; f1=$filters
+      f2=""; if [ ${#cache_anc[@]} -gt 0 ]; then pp CANC literal "${cache_anc[@]}"; f2=$filters; fi
+      profile+=$'\n(allow file-write*'"$f1$f2)"
+    fi
+    nv=(${never[@]+"${never[@]}"} ${bins_plain[@]+"${bins_plain[@]}"} ${git_protect[@]+"${git_protect[@]}"})
+    if [ -n "$marker" ]; then canon "$marker"; nv+=("$CANON"); fi
+    [ -n "$state_dir" ] && nv+=("$state_dir")
+    pp NEVER subpath "${nv[@]}"; profile+=$'\n(deny file-write*'"$filters)"
+    # Credential paths: no reading, writing or connecting.
+    profile+=$'\n(deny file-read* file-write* network-outbound'
     for entry in "${cred_paths[@]}"; do
       case "$entry" in *'"'*|*\\*) continue ;; esac
       case "$entry" in
@@ -426,11 +678,9 @@ elif [ "$(uname -s)" = Darwin ]; then
         *) profile+=$'\n  (literal (string-append (param "REAL_HOME") "/'"$entry"'"))' ;;
       esac
     done
-    i=0
     for r in ${resolved[@]+"${resolved[@]}"}; do
-      params+=(-D "CRED_$i=${r#?:}")
-      case "$r" in d:*) profile+=$'\n  (subpath (param "CRED_'$i'"))' ;; *) profile+=$'\n  (literal (param "CRED_'$i'"))' ;; esac
-      i=$((i + 1))
+      case "$r" in d:*) pp CRED subpath "${r#d:}" ;; *) pp CRED literal "${r#f:}" ;; esac
+      profile+=$filters
     done
     profile+=')'
     # No renaming or replacing a folder above a protected path (rename needs
@@ -438,31 +688,10 @@ elif [ "$(uname -s)" = Darwin ]; then
     # stops something else being moved into the folder's place).
     # (A deny with no filter would deny everything, so it is only added with paths.)
     if [ ${#ancestors[@]} -gt 0 ]; then
-      profile+=$'\n(deny file-write-unlink file-write-create'
-      i=0
-      for a in "${ancestors[@]}"; do
-        params+=(-D "ANC_$i=$a"); profile+=$'\n  (literal (param "ANC_'$i'"))'; i=$((i + 1))
-      done
-      profile+=')'
-    fi
-    # Git hooks, info and config files: never written by a check (reads stay allowed).
-    if [ ${#git_protect[@]} -gt 0 ]; then
-      profile+=$'\n(deny file-write*'
-      i=0
-      for g in "${git_protect[@]}"; do
-        params+=(-D "GIT_$i=${g#?:}")
-        case "$g" in d:*) profile+=$'\n  (subpath (param "GIT_'$i'"))' ;; *) profile+=$'\n  (literal (param "GIT_'$i'"))' ;; esac
-        i=$((i + 1))
-      done
-      profile+=')'
+      pp ANC literal "${ancestors[@]}"; profile+=$'\n(deny file-write-unlink file-write-create'"$filters)"
     fi
     if [ ${#missing_ancestors[@]} -gt 0 ]; then
-      profile+=$'\n(deny file-write-unlink'
-      i=0
-      for a in "${missing_ancestors[@]}"; do
-        params+=(-D "MANC_$i=$a"); profile+=$'\n  (literal (param "MANC_'$i'"))'; i=$((i + 1))
-      done
-      profile+=')'
+      pp MANC literal "${missing_ancestors[@]}"; profile+=$'\n(deny file-write-unlink'"$filters)"
     fi
     # Agent and daemon sockets: the socket folders (app agents, gpg, Docker-type
     # daemons), the system Docker socket, the per-user launchd socket folders, and the
@@ -474,10 +703,7 @@ elif [ "$(uname -s)" = Darwin ]; then
       socks+=$'\n  (subpath (string-append (param "REAL_HOME") "/'"$s"'"))'
     done
     profile+=$socks
-    i=0
-    for s in ${agent_socks[@]+"${agent_socks[@]}"}; do
-      params+=(-D "AGENT_SOCK_$i=$s"); profile+=$'\n  (literal (param "AGENT_SOCK_'$i'"))'; i=$((i + 1))
-    done
+    if [ ${#agent_socks[@]} -gt 0 ]; then pp AGENT_SOCK literal "${agent_socks[@]}"; profile+=$filters; fi
     profile+=')'
     # Nothing in a socket folder can be created, removed, renamed or hard-linked, so a
     # socket (or the folder holding it) cannot be moved or linked out and connected to.
@@ -487,20 +713,32 @@ elif [ "$(uname -s)" = Darwin ]; then
     profile+=$'\n(deny mach-lookup (global-name "com.apple.SecurityServer"))'
     sandbox=(/usr/bin/sandbox-exec "${params[@]}" -p "$profile")
   else
-    warn "sandbox-exec not found; checks run without the credential-path sandbox"
+    warn "sandbox-exec not found; checks run without the sandbox"
   fi
 elif command -v bwrap >/dev/null 2>&1; then
-  bw=(bwrap --dev-bind / / --die-with-parent)
+  # Read-only root, writable binds for the allowlist, read-only binds again for what is
+  # never writable (later mounts win). Untested here.
+  bw=(bwrap --ro-bind / / --dev-bind /dev /dev --die-with-parent)
   isolate=(--unshare-pid --proc /proc --unshare-ipc)
-  if bwrap --dev-bind / / "${isolate[@]}" true >/dev/null 2>&1; then
+  if bwrap --ro-bind / / --dev-bind /dev /dev "${isolate[@]}" true >/dev/null 2>&1; then
     sandbox=("${bw[@]}" "${isolate[@]}"); procs_isolated=1
-  elif bwrap --dev-bind / / true >/dev/null 2>&1; then
+  elif bwrap --ro-bind / / --dev-bind /dev /dev true >/dev/null 2>&1; then
     warn "bwrap cannot create a pid namespace here; checks can see other processes"
     sandbox=("${bw[@]}")
   else
-    warn "bwrap cannot start here; checks run without the credential-path sandbox"
+    warn "bwrap cannot start here; checks run without the sandbox"
   fi
   if [ ${#sandbox[@]} -gt 0 ]; then
+    rw() { for p in "$@"; do [ -d "$p" ] && sandbox+=(--bind "$p" "$p"); done; return 0; }
+    ro() { for p in "$@"; do if [ -e "$p" ] && [ ! -L "$p" ]; then sandbox+=(--ro-bind "$p" "$p"); fi; done; return 0; }
+    rw ${tmp_dirs[@]+"${tmp_dirs[@]}"}
+    [ -n "$run_dir" ] && ro "$run_dir"
+    rw "${work_dirs[@]}"
+    ro ${bins_outer[@]+"${bins_outer[@]}"}
+    rw ${cache_dirs[@]+"${cache_dirs[@]}"}
+    ro ${never[@]+"${never[@]}"} ${bins_plain[@]+"${bins_plain[@]}"} ${git_protect[@]+"${git_protect[@]}"}
+    [ -n "$marker" ] && ro "$marker"
+    [ -n "$state_dir" ] && ro "$state_dir"
     # The per-user runtime folder: agent sockets (gpg, gnome-keyring, gcr), the session
     # D-Bus (Secret Service), podman auth and rootless docker. Replaced whole by an
     # empty tmpfs, unless the checks folder or TMPDIR is inside it; then only the
@@ -508,10 +746,9 @@ elif command -v bwrap >/dev/null 2>&1; then
     # because bwrap would have to create its parent inside the empty tmpfs.
     rt=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
     rt_whole=""
-    inside() { case "$1/" in "$2"/*) return 0 ;; esac; return 1; }
     if [ -d "$rt" ] && rt=$(resolve "$rt") && [ -n "$rt" ] && [ "$rt" != / ]; then
-      dir_abs=$(cd "$dir" && pwd -P); tmp_abs=$(resolve "${TMPDIR:-/tmp}") || tmp_abs=""
-      if inside "$dir_abs" "$rt" || { [ -n "$tmp_abs" ] && inside "$tmp_abs" "$rt"; }; then
+      tmp_abs=$(resolve "${TMPDIR:-/tmp}") || tmp_abs=""
+      if inside "$work" "$rt" || { [ -n "$tmp_abs" ] && inside "$tmp_abs" "$rt"; }; then
         for e in "$rt"/gnupg "$rt"/keyring "$rt"/gcr "$rt"/bus "$rt"/*agent* "$rt"/containers "$rt"/docker.sock "$rt"/podman; do
           if [ -d "$e" ] && [ ! -L "$e" ]; then sandbox+=(--tmpfs "$e"); elif [ -e "$e" ]; then sandbox+=(--ro-bind /dev/null "$e"); fi
         done
@@ -542,16 +779,9 @@ elif command -v bwrap >/dev/null 2>&1; then
       skip=0; for d in ${sshdirs[@]+"${sshdirs[@]}"}; do inside "$s" "$d" && skip=1; done
       [ "$skip" -eq 1 ] || mask f "$s"
     done
-    # Git hooks, info and config files read-only (bind mounts cannot be renamed away).
-    # Untested, like the rest of the bwrap path; a missing hooks folder cannot be
-    # mounted, so its creation is caught only by the hooks fingerprint.
-    for g in ${git_protect[@]+"${git_protect[@]}"}; do
-      p=${g#?:}
-      if [ -e "$p" ] && [ ! -L "$p" ]; then sandbox+=(--ro-bind "$p" "$p"); fi
-    done
   fi
 else
-  warn "bwrap not found; checks run without the credential-path sandbox"
+  warn "bwrap not found; checks run without the sandbox"
 fi
 
 # --- credentials in the parent's environment ---
@@ -561,12 +791,18 @@ fi
 # same-user non-Apple binary, claude included; Linux without a pid namespace:
 # /proc/<pid>/environ), a check can read them there. Names only, never values.
 # Every exported name is checked with the scrub's own denied() test plus the usual key
-# shapes. Paths to sockets and helper programs are not secrets. ${!name:+x} tests
-# for a value without expanding it, so even "bash -x run-checks.sh" never traces one.
+# shapes. Paths to sockets and helper programs, and settings that only look like
+# credentials (a region, a profile name, a user name, a token URL, a key id, an
+# endpoint), are not secrets. AWS_ACCESS_KEY_ID is counted: with the secret key it is a
+# credential pair. ${!name:+x} tests for a value without expanding it, so even
+# "bash -x run-checks.sh" never traces one.
 parent_creds=()
 while IFS= read -r name; do
   case "$name" in
     SSH_AUTH_SOCK|GIT_ASKPASS|SSH_ASKPASS) continue ;;
+    AWS_ACCESS_KEY_ID) ;;
+    AWS_REGION|AWS_DEFAULT_REGION|AWS_PROFILE|AWS_SDK_LOAD_CONFIG|TOKENIZERS_PARALLELISM) continue ;;
+    *_USERNAME|*_USER|*_TOKEN_URL|*_KEY_ID|*_ENDPOINT) continue ;;
     *API_KEY*|*_KEY|*TOKEN*|*SECRET*|*PASSWORD*|*CREDENTIAL*) ;;
     *) denied "$name" || continue ;;
   esac
@@ -584,27 +820,21 @@ if [ ${#parent_creds[@]} -gt 0 ] && [ "$procs_isolated" -eq 0 ]; then
   warn "$creds_msg Set SURROGENT_REQUIRE_CLEAN_PARENT_ENV=1 to refuse instead."
 fi
 
-if [ "${SURROGENT_CHECKS_REAL_HOME:-}" = "1" ] && [ -n "$real_home" ]; then
+if [ "$real_mode" -eq 1 ]; then
   envargs+=("HOME=$real_home")
 else
-  fakehome=$(mktemp -d)
   envargs+=("HOME=$fakehome")
-  # set_if_dir <name> <path>: pass a credential-free toolchain location by path.
+  # set_if_dir <name> <path>: pass a credential-free, read-only toolchain location by path.
   set_if_dir() { if [ -z "${!1:-}" ] && [ -n "$real_home" ] && [ -d "$2" ]; then envargs+=("$1=$2"); fi; }
-  if [ -d "$real_home/Library/pnpm" ]; then set_if_dir PNPM_HOME "$real_home/Library/pnpm"
-  else set_if_dir PNPM_HOME "$real_home/.local/share/pnpm"; fi
   set_if_dir NVM_DIR "$real_home/.nvm"
   set_if_dir RUSTUP_HOME "$real_home/.rustup"
   set_if_dir PYENV_ROOT "$real_home/.pyenv"
-  set_if_dir GOPATH "$real_home/go"
-  if [ -n "$real_home" ] && [ -d "$real_home/.npm" ]; then envargs+=("NPM_CONFIG_CACHE=$real_home/.npm"); fi
 fi
 : > "$log.npmrc"
-trap 'killgroup; rm -f "$log" "$log.tail" "$log.npmrc"; [ -n "$fakehome" ] && rm -rf "$fakehome"' EXIT
 envargs+=(GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=credential.helper GIT_CONFIG_VALUE_0=
   "NPM_CONFIG_USERCONFIG=$log.npmrc")
 
-tracked() { git -C "$dir" status --porcelain --untracked-files=no 2>/dev/null; }
+tracked() { gsafe -C "$dir" status --porcelain --untracked-files=no --ignore-submodules=all 2>/dev/null; }
 before=""
 [ "$is_git" -eq 1 ] && before=$(tracked)
 hooks_before=""
@@ -615,31 +845,65 @@ hooks_before=""
 set -m
 (cd "$dir" && exec env -i "${envargs[@]}" ${sandbox[@]+"${sandbox[@]}"} "$@") >"$log" 2>&1 </dev/null &
 pgid=$!
+# The watcher, in a process group of its own too (outside the checks' group and this
+# script's): once a second it checks that this script is alive; when it is gone (killed
+# with SIGKILL, so no trap ran), it stops the checks' group, TERM then KILL, removes the
+# temp files and exits. killgroup stops it when this script ends normally. Its output
+# goes nowhere, so it never holds this script's stdout open.
+self=$$
+(
+  set +m   # its own commands (sleep, kill) stay in its group, so killgroup stops them too
+  while kill -0 "$self" 2>/dev/null; do sleep 1; done
+  kill -TERM -- "-$pgid" 2>/dev/null
+  sleep 1
+  kill -KILL -- "-$pgid" 2>/dev/null
+  cleanup_files
+) </dev/null >/dev/null 2>&1 &
+watcher=$!
+disown "$watcher" 2>/dev/null   # no job report when killgroup kills it
 set +m
 wait "$pgid"
 code=$?
 killgroup
 
+# Git, after the command: first resolve again where git looks. Only if nothing moved is
+# any other git command run here (status, the fingerprint's hash-object); a redirected
+# git dir is never touched.
+git_msg=""
 changed=""
 if [ "$is_git" -eq 1 ]; then
-  after=$(tracked)
-  if [ "$after" != "$before" ]; then
-    # Paths whose status line is new or different after the command.
-    changed=$(comm -13 <(printf '%s\n' "$before" | LC_ALL=C sort) <(printf '%s\n' "$after" | LC_ALL=C sort) \
-      | sed -E 's/^.. //; s/^.* -> //' | sed '/^$/d')
+  where_after=$(git_where) || where_after="unresolved"
+  if [ "$where_after" != "$where_before" ]; then
+    git_msg="the git dir, common dir or hooks path changed while the checks ran (before: $(tr '\n' ' ' <<< "$where_before")after: $(tr '\n' ' ' <<< "$where_after"))"
+  elif [ "$(hooks_fingerprint)" != "$hooks_before" ]; then
+    git_msg="the git hooks or core.hooksPath changed while the checks ran"
+  fi
+  if [ "$where_after" = "$where_before" ]; then
+    after=$(tracked)
+    if [ "$after" != "$before" ]; then
+      # Paths whose status line is new or different after the command.
+      changed=$(comm -13 <(printf '%s\n' "$before" | LC_ALL=C sort) <(printf '%s\n' "$after" | LC_ALL=C sort) \
+        | sed -E 's/^.. //; s/^.* -> //' | sed '/^$/d')
+    fi
   fi
 fi
 
-# Changed hooks (in .git where the sandbox could not stop it, or in a core.hooksPath
-# folder inside the work tree) would run unsandboxed on the next commit: fail, and
-# say that the owner must look before anything else runs git here.
-if [ "$is_git" -eq 1 ] && [ "$(hooks_fingerprint)" != "$hooks_before" ]; then
+# Changed hooks or a moved git dir would run code unsandboxed on the next git command:
+# fail, write the needs-owner marker, and say that the owner must look before anything
+# else runs git here.
+if [ -n "$git_msg" ]; then
   hooks_msg="checks changed git hooks — needs owner"
   echo "run-checks.sh: $hooks_msg" >&2
-  printf '\nrun-checks.sh: the git hooks or core.hooksPath changed while the checks ran. Run no git commit or other git command in %s until the owner has looked.\nrun-checks.sh: %s\n' \
-    "$dir" "$hooks_msg" >> "$log"
+  printf '\nrun-checks.sh: %s. Run no git commit or other git command in %s until the owner has looked.\nrun-checks.sh: %s\n' \
+    "$git_msg" "$dir" "$hooks_msg" >> "$log"
+  needs_owner "$hooks_msg" "$git_msg in $dir"
   emit 126 "$changed"
   exit 1
+fi
+# The no-checks script (the skill's checks.sh when nothing can run): exit 2, last line
+# "no test command". No round can be verified, so the owner must add a test command.
+if [ "$code" -eq 2 ] && [ "$(sed '/^[[:space:]]*$/d' "$log" | tail -n 1)" = "no test command" ]; then
+  needs_owner "no test command" "checks.sh exits 2: no test command ($dir)"
 fi
 
 emit "$code" "$changed"

@@ -6,7 +6,11 @@
 # because of local leftovers. The temp folder is always removed.
 # The clone and the command run through run-checks.sh, so the command gets its
 # outward-step tripwire, its credential-free environment with a temp HOME (accident
-# prevention only) and its credential-path sandbox (see run-checks.sh).
+# prevention only) and its sandbox (see run-checks.sh). The clone runs through
+# safe-git.sh, so no hook runs, and inside the sandbox.
+# A needs-owner marker run-checks.sh writes is keyed by <repo-dir> (SURROGENT_MARKER_REPO),
+# not by the temp clone, unless SURROGENT_RUN_DIR or SURROGENT_MARKER_REPO is already set;
+# record-round.sh looks it up from the run's worktree.
 # Exits 0 when the command passed, 1 when it (or the clone) failed, 2 on bad usage.
 set -uo pipefail
 
@@ -16,12 +20,13 @@ if [ $# -lt 3 ] || [ ! -d "$1" ]; then
   exit 2
 fi
 repo=$(cd "$1" && pwd -P); branch=$2; shift 2
+export SURROGENT_MARKER_REPO="${SURROGENT_MARKER_REPO:-$repo}"
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 130' INT TERM
 
-if ! clone=$("$here/run-checks.sh" "$tmp" git clone --quiet --branch "$branch" --single-branch "$repo" clone); then
+if ! clone=$("$here/run-checks.sh" "$tmp" "$here/safe-git.sh" clone --quiet --branch "$branch" --single-branch "$repo" clone); then
   printf '%s\n' "$clone"
   exit 1
 fi
