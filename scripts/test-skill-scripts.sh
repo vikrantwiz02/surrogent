@@ -13,7 +13,9 @@ cli="$public/packages/brain/dist/cli.js"
 [ -f "$cli" ] || { echo "build the brain first: pnpm -r build" >&2; exit 2; }
 
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+bgpids=()   # harmless processes the tests start (fake ssh-agents, a tail); killed on exit
+cleanup() { for p in ${bgpids[@]+"${bgpids[@]}"}; do kill "$p" 2>/dev/null; done; rm -rf "$tmp"; }
+trap cleanup EXIT
 tmp=$(cd "$tmp" && pwd -P)
 pass=0; failn=0
 ok() { echo "ok - $1"; pass=$((pass+1)); }
@@ -157,6 +159,15 @@ tailtxt=$(field "$envout" j.logTail)
 grep -qx "GH_TOKEN=unset" <<< "$tailtxt" && grep -qx "SSH_AUTH_SOCK=unset" <<< "$tailtxt" \
   && ok "verify-clean: checks run without GH_TOKEN and SSH_AUTH_SOCK" || bad "verify-clean env: $tailtxt"
 
+# The whole process tree under the checks starts from the scrubbed environment: a
+# grandchild's full environment holds none of the parent's values (all fake).
+treeout=$(SURRO_PARENT_ONLY=fake-parent-value-1 ANTHROPIC_API_KEY=fake-anthropic-value-2 \
+  "$scripts/run-checks.sh" "$repo" bash -c 'bash -c env' 2>/dev/null)
+treetail=$(field "$treeout" j.logTail)
+if [ -n "$treetail" ] && ! grep -q 'fake-parent-value-1\|fake-anthropic-value-2\|SURRO_PARENT_ONLY' <<< "$treetail"; then
+  ok "run-checks: processes under the checks never inherit the parent environment"
+else bad "env inheritance: $treetail"; fi
+
 # Credential-path sandbox (macOS sandbox-exec). The "real home" is a temp folder with
 # fake credential files, so no real credential is ever read.
 if [ "$(uname -s)" = Darwin ] && [ -x /usr/bin/sandbox-exec ]; then
@@ -172,7 +183,7 @@ home=$1; shift
 for f in "$@"; do
   if cat "$home/$f" >/dev/null 2>&1; then echo "$f=read"; else echo "$f=denied"; fi
 done
-if echo x > "$1/.ssh/new_key" 2>/dev/null; then echo "write=allowed"; else echo "write=denied"; fi
+if echo x > "$home/.ssh/new_key" 2>/dev/null; then echo "write=allowed"; else echo "write=denied"; fi
 SH
   # The file names are arguments, not script lines, so the tripwire scan stays out of it.
   files=(.ssh/id_test .config/gh/hosts.yml .netrc notes.txt)
@@ -190,6 +201,85 @@ SH
   set -e
   grep -qx ".ssh/id_test=read" <<< "$(field "$nsout" j.logTail)" && grep -q "warning: SURROGENT_CHECKS_NO_SANDBOX=1" "$tmp/nswarn" \
     && ok "sandbox: SURROGENT_CHECKS_NO_SANDBOX=1 turns it off with a warning" || bad "no-sandbox: $nsout $(cat "$tmp/nswarn")"
+
+  # Registry additions, including a folder name with a space.
+  newpaths=(.config/git/credentials .config/hub .terraform.d/credentials.tfrc.json .config/containers/auth.json
+    .config/glab-cli/config.yml .azure/accessTokens.json .config/op/config .password-store/site.gpg
+    .local/share/keyrings/login.keyring "Library/Application Support/com.github.GitHub/token")
+  for f in "${newpaths[@]}"; do mkdir -p "$fakereal/$(dirname "$f")"; echo fake > "$fakereal/$f"; done
+  set +e
+  sbout=$(SURROGENT_REAL_HOME="$fakereal" "$scripts/run-checks.sh" "$repo" bash "$tmp/readcreds.sh" "$fakereal" "${newpaths[@]}" 2>/dev/null)
+  set -e
+  sbtail=$(field "$sbout" j.logTail)
+  for f in "${newpaths[@]}"; do
+    grep -qxF "$f=denied" <<< "$sbtail" && ok "sandbox: reading ~/$f fails" || bad "sandbox read $f: $sbtail"
+  done
+
+  # Symlinked credentials: ~/.ssh is a link to another folder, and a key inside it is a
+  # link to a file elsewhere. Reads through the links and at the targets all fail.
+  linkhome="$tmp/linkhome"; sshtarget="$tmp/ssh-target"; keyelsewhere="$tmp/keys-elsewhere"
+  mkdir -p "$linkhome" "$sshtarget" "$keyelsewhere"
+  echo fake-key > "$sshtarget/id_test"; echo fake-ext > "$keyelsewhere/id_ext"
+  ln -s "$sshtarget" "$linkhome/.ssh"; ln -s "$keyelsewhere/id_ext" "$sshtarget/id_ext"
+  echo plain > "$linkhome/notes.txt"
+  set +e
+  sbout=$(SURROGENT_REAL_HOME="$linkhome" "$scripts/run-checks.sh" "$repo" bash "$tmp/readcreds.sh" / \
+    "$linkhome/.ssh/id_test" "$sshtarget/id_test" "$linkhome/.ssh/id_ext" "$keyelsewhere/id_ext" "$linkhome/notes.txt" 2>/dev/null)
+  set -e
+  sbtail=$(field "$sbout" j.logTail)
+  for f in "$linkhome/.ssh/id_test" "$sshtarget/id_test" "$linkhome/.ssh/id_ext" "$keyelsewhere/id_ext"; do
+    grep -qxF "$f=denied" <<< "$sbtail" && ok "sandbox: symlinked credential read fails: ${f#"$tmp"/}" || bad "symlink read $f: $sbtail"
+  done
+  grep -qxF "$linkhome/notes.txt=read" <<< "$sbtail" && ok "sandbox: a normal file next to a symlinked .ssh stays readable" \
+    || bad "symlink home normal file: $sbtail"
+
+  # Process inspection: a harmless process started here is visible to lsof outside the
+  # sandbox but not inside. ps is setuid, so the sandbox cannot run it at all.
+  tail -f /dev/null >/dev/null 2>&1 & other=$!; bgpids+=("$other")
+  cat > "$tmp/procs.sh" <<'SH'
+#!/usr/bin/env bash
+if lsof -p "$1" >/dev/null 2>&1; then echo "lsof=read"; else echo "lsof=denied"; fi
+if ps -E -p "$1" -o command= >/dev/null 2>&1; then echo "ps=read"; else echo "ps=denied"; fi
+SH
+  if command -v lsof >/dev/null 2>&1 && lsof -p "$other" >/dev/null 2>&1; then
+    set +e; prout=$("$scripts/run-checks.sh" "$repo" bash "$tmp/procs.sh" "$other" 2>/dev/null); set -e
+    prtail=$(field "$prout" j.logTail)
+    grep -qx "lsof=denied" <<< "$prtail" && ok "sandbox: another process's info (lsof -p) is denied" || bad "process info: $prtail"
+    grep -qx "ps=denied" <<< "$prtail" && ok "sandbox: ps -E on another process fails" || bad "ps -E: $prtail"
+    set +e; prout=$(SURROGENT_CHECKS_NO_SANDBOX=1 "$scripts/run-checks.sh" "$repo" bash "$tmp/procs.sh" "$other" 2>/dev/null); set -e
+    grep -qx "lsof=read" <<< "$(field "$prout" j.logTail)" && ok "sandbox: without the sandbox lsof -p works (control)" \
+      || bad "process info control: $prout"
+  else
+    echo "NOTICE: lsof cannot inspect a test process here; skipping the process-info tests."
+  fi
+  { kill "$other"; wait "$other"; } 2>/dev/null || true
+
+  # SSH agent: fake agents with no keys, started here (never the owner's). One socket is
+  # the parent's SSH_AUTH_SOCK, the other sits in a launchd-style folder.
+  if command -v ssh-agent >/dev/null 2>&1 && command -v ssh-add >/dev/null 2>&1; then
+    agentdir=$(mktemp -d /tmp/surrogent-agent.XXXXXX); launchdir=$(mktemp -d /tmp/com.apple.launchd.surrogent-test.XXXXXX)
+    ssh-agent -a "$agentdir/agent.sock" -s > "$tmp/agent1.env"; a1=$(sed -n 's/^SSH_AGENT_PID=\([0-9]*\).*/\1/p' "$tmp/agent1.env")
+    ssh-agent -a "$launchdir/Listeners" -s > "$tmp/agent2.env"; a2=$(sed -n 's/^SSH_AGENT_PID=\([0-9]*\).*/\1/p' "$tmp/agent2.env")
+    bgpids+=("$a1" "$a2")
+    cat > "$tmp/agent.sh" <<'SH'
+#!/usr/bin/env bash
+for s in "$@"; do SSH_AUTH_SOCK=$s ssh-add -l >/dev/null 2>&1; echo "agent=$?"; done
+SH
+    set +e
+    SSH_AUTH_SOCK="$agentdir/agent.sock" ssh-add -l >/dev/null 2>&1; c1=$?
+    SSH_AUTH_SOCK="$launchdir/Listeners" ssh-add -l >/dev/null 2>&1; c2=$?
+    agout=$(SSH_AUTH_SOCK="$agentdir/agent.sock" "$scripts/run-checks.sh" "$repo" bash "$tmp/agent.sh" "$agentdir/agent.sock" "$launchdir/Listeners" 2>/dev/null)
+    set -e
+    agtail=$(field "$agout" j.logTail)
+    # ssh-add -l: 1 = reached an agent with no keys, 2 = could not connect.
+    [ "$c1" -eq 1 ] && [ "$c2" -eq 1 ] && ok "sandbox: the fake agents answer outside the sandbox (control)" || bad "agent control: $c1 $c2"
+    [ "$(sed -n 1p <<< "$agtail")" = "agent=2" ] && ok "sandbox: the parent's SSH agent socket cannot be reached" || bad "agent socket: $agtail"
+    [ "$(sed -n 2p <<< "$agtail")" = "agent=2" ] && ok "sandbox: launchd agent socket folders cannot be reached" || bad "launchd socket: $agtail"
+    kill "$a1" "$a2" 2>/dev/null || true
+    rm -rf "$agentdir" "$launchdir"
+  else
+    echo "NOTICE: no ssh-agent; skipping the SSH agent socket tests."
+  fi
 else
   echo "NOTICE: not macOS with sandbox-exec; skipping the credential-path sandbox tests."
 fi

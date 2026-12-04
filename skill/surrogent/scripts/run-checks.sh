@@ -7,7 +7,8 @@
 # Exits 0 when the command passed, 1 when it failed or was refused, 2 on bad usage.
 #
 # Three layers keep checks local. Layers 1 and 2 prevent accidents; only layer 3
-# enforces anything, and only for the listed credential files.
+# enforces anything, and only for the listed credential files, SSH agent sockets and
+# (with the limit noted below) other processes.
 #
 # 1. Tripwire (advisory). The script a shell will execute is scanned before anything
 #    runs: the file argument of bash/sh/zsh/dash/ksh (as in "bash checks.sh"), or the
@@ -44,19 +45,35 @@
 #    removed, but every login file under the real HOME that layer 3 does not cover
 #    (all of them where there is no sandbox) is then found by the usual tools.
 #
-# 3. Credential-path sandbox. The command cannot read or write these paths under the
-#    real home ($SURROGENT_REAL_HOME, else $HOME; the override exists for tests):
-#    .ssh .config/gh .aws .config/gcloud .kube .gnupg Library/Keychains (folders),
-#    .npmrc .yarnrc.yml .pypirc .cargo/credentials .cargo/credentials.toml
-#    .git-credentials .netrc .docker/config.json (files).
-#    - macOS: sandbox-exec with a profile that allows everything else. The home is
-#      passed with -D, never spliced into the profile text. The profile also denies
-#      mach-lookup of com.apple.SecurityServer, so the keychain cannot be queried;
-#      git, node and pnpm work under it.
-#    - Linux: bwrap when installed, binding the whole filesystem and masking those
-#      paths (folders with tmpfs, files with /dev/null). Without bwrap, or where bwrap
-#      cannot start, a one-line warning is printed and the checks run without it.
+# 3. Credential-path sandbox. The command cannot read, write or connect to (sockets)
+#    the paths in the cred_paths registry below, under the real home
+#    ($SURROGENT_REAL_HOME, else $HOME; the override exists for tests): ~/.ssh,
+#    ~/.gnupg, ~/.aws, ~/.azure, ~/.kube, gh/glab/gcloud/op/hub config, keyrings,
+#    pass, the keychain, npm/yarn/pypi/cargo/docker/podman/terraform tokens,
+#    .netrc and git credential files. A listed path that is a symlink, or sits under
+#    a symlinked folder, is also denied at its resolved target, as is the target of
+#    any symlink up to two levels inside a listed folder.
+#    - macOS: sandbox-exec with a profile that allows everything else. The home,
+#      resolved targets and agent socket are passed with -D, never spliced into the
+#      profile text. The profile also denies:
+#        * connecting to SSH agents: the parent's $SSH_AUTH_SOCK (and its resolved
+#          target) and the per-user launchd socket folders /private/tmp/com.apple.launchd.*;
+#        * process inspection of anything but the command itself and its direct
+#          children (process-info*: pid info, executable paths, open files);
+#        * mach-lookup of com.apple.SecurityServer, so the keychain cannot be queried.
+#      git, node and pnpm work under it. Not covered on macOS: the kernel hands any
+#      same-user process the argv of other processes (sysctl KERN_PROCARGS2) and no
+#      sandbox rule mediates that, so do not put secrets in command-line arguments.
+#      The environment of other processes is not readable: the kernel strips it from
+#      KERN_PROCARGS2, and setuid tools such as ps cannot be run inside the sandbox.
+#    - Linux: bwrap when installed, binding the whole filesystem, masking those paths
+#      at their resolved locations (folders with tmpfs, files and the agent socket
+#      with /dev/null), in new pid and IPC namespaces with a fresh /proc, so other
+#      processes are invisible. Without bwrap, or where bwrap cannot start, a
+#      one-line warning is printed and the checks run without it.
 #    - SURROGENT_CHECKS_NO_SANDBOX=1 turns layer 3 off, with a warning.
+#    The command is started through env -i, so neither the sandbox wrapper nor
+#    anything it runs inherits the parent's environment.
 #
 # Network access itself is not blocked by any layer; full network isolation is left
 # to the app's sandbox.
@@ -176,37 +193,128 @@ done
 real_home=${HOME:-}
 
 # --- credential-path sandbox (layer 3) ---
-cred_dirs=(.ssh .config/gh .aws .config/gcloud .kube .gnupg Library/Keychains)
-cred_files=(.npmrc .yarnrc.yml .pypirc .cargo/credentials .cargo/credentials.toml .git-credentials .netrc .docker/config.json)
+# The credential registry, relative to the real home: one entry per line, folders end
+# in "/". Add new login locations here; both the macOS and Linux sandboxes read it.
+# Names must not contain a double quote or backslash (they go into the profile text).
+# This is a denylist on purpose: a home that is denied by default breaks toolchains
+# (pnpm store, nvm, rustup, pyenv, Go modules, caches), so known secrets are blocked
+# and everything else stays reachable. Anything not listed here is readable.
+cred_paths=(
+  .ssh/ .gnupg/ .aws/ .azure/ .kube/ .password-store/ .1password/
+  .config/gh/ .config/glab-cli/ .config/gcloud/ .config/op/
+  .local/share/keyrings/
+  "Library/Keychains/" "Library/Application Support/com.github.GitHub/"
+  .npmrc .yarnrc.yml .pypirc .netrc .git-credentials .config/git/credentials .config/hub
+  .cargo/credentials .cargo/credentials.toml .docker/config.json .config/containers/auth.json
+  .terraform.d/credentials.tfrc.json
+)
 sandbox=()
 sandbox_home=${SURROGENT_REAL_HOME:-$real_home}
 if [ -n "$sandbox_home" ] && [ -d "$sandbox_home" ]; then sandbox_home=$(cd "$sandbox_home" && pwd -P); fi
 warn() { echo "run-checks.sh: warning: $*" >&2; }
+
+# resolve <path>: prints the path with every symlink resolved (the path must exist).
+resolve() {
+  if command -v realpath >/dev/null 2>&1; then realpath "$1" 2>/dev/null; return; fi
+  local p=$1 t i=0 d
+  while [ -L "$p" ] && [ "$i" -lt 40 ]; do
+    t=$(readlink "$p"); case "$t" in /*) p=$t ;; *) p="$(dirname "$p")/$t" ;; esac; i=$((i + 1))
+  done
+  if [ -d "$p" ]; then (cd -P "$p" 2>/dev/null && pwd -P)
+  else d=$(cd -P "$(dirname "$p")" 2>/dev/null && pwd -P) && printf '%s/%s\n' "$d" "$(basename "$p")"; fi
+}
+# Symlinked credentials: the sandboxes match resolved paths, so a listed path that is
+# a symlink, or sits under a symlinked folder, would escape a deny on its own name.
+# For each listed path that exists, its resolved target is denied too, and so is the
+# target of any symlink up to two levels inside a listed folder (~/.ssh/id_x -> elsewhere).
+# Collected as "d:<path>" (folder) or "f:<path>" (file); only ever passed as parameters.
+resolved=()
+add_resolved() { # add_resolved <path>
+  local r; r=$(resolve "$1") || return 0
+  [ -n "$r" ] || return 0
+  if [ -d "$r" ]; then resolved+=("d:$r"); elif [ -e "$r" ]; then resolved+=("f:$r"); fi
+}
+if [ -n "$sandbox_home" ]; then
+  for entry in "${cred_paths[@]}"; do
+    p="$sandbox_home/${entry%/}"
+    [ -e "$p" ] || [ -L "$p" ] || continue
+    [ "$(resolve "$p")" != "$p" ] && add_resolved "$p"
+    if [ -d "$p" ]; then
+      while IFS= read -r l; do add_resolved "$l"; done < <(find "$p/" -maxdepth 2 -type l 2>/dev/null)
+    fi
+  done
+fi
+# The parent's SSH agent socket, for the sandbox to block (the variable itself is
+# never passed to checks). Canonical folder plus the resolved target of a symlink.
+agent_socks=()
+if [ -n "${SSH_AUTH_SOCK:-}" ]; then
+  d=$(cd -P "$(dirname "$SSH_AUTH_SOCK")" 2>/dev/null && pwd -P) && agent_socks+=("$d/$(basename "$SSH_AUTH_SOCK")")
+  r=$(resolve "$SSH_AUTH_SOCK") && [ -n "$r" ] && agent_socks+=("$r")
+fi
+
 if [ "${SURROGENT_CHECKS_NO_SANDBOX:-}" = "1" ]; then
   warn "SURROGENT_CHECKS_NO_SANDBOX=1: checks can read credential files under $sandbox_home"
 elif [ -z "$sandbox_home" ]; then
   warn "no home folder known; checks run without the credential-path sandbox"
 elif [ "$(uname -s)" = Darwin ]; then
   if [ -x /usr/bin/sandbox-exec ]; then
-    # The profile text is built only from the constant names above; the home path
-    # arrives as the REAL_HOME parameter.
+    # The profile text is built only from the constant names above and parameter
+    # names; the home, resolved targets and agent socket arrive as -D parameters.
+    params=(-D "REAL_HOME=$sandbox_home")
     profile='(version 1)
 (allow default)
-(deny file-read* file-write*'
-    for d in "${cred_dirs[@]}"; do profile+=$'\n  (subpath (string-append (param "REAL_HOME") "/'"$d"'"))'; done
-    for f in "${cred_files[@]}"; do profile+=$'\n  (literal (string-append (param "REAL_HOME") "/'"$f"'"))'; done
-    profile+=$')\n(deny mach-lookup (global-name "com.apple.SecurityServer"))'
-    sandbox=(/usr/bin/sandbox-exec -D "REAL_HOME=$sandbox_home" -p "$profile")
+(deny file-read* file-write* network-outbound'
+    for entry in "${cred_paths[@]}"; do
+      case "$entry" in *'"'*|*\\*) continue ;; esac
+      case "$entry" in
+        */) profile+=$'\n  (subpath (string-append (param "REAL_HOME") "/'"${entry%/}"'"))' ;;
+        *) profile+=$'\n  (literal (string-append (param "REAL_HOME") "/'"$entry"'"))' ;;
+      esac
+    done
+    i=0
+    for r in ${resolved[@]+"${resolved[@]}"}; do
+      params+=(-D "CRED_$i=${r#?:}")
+      case "$r" in d:*) profile+=$'\n  (subpath (param "CRED_'$i'"))' ;; *) profile+=$'\n  (literal (param "CRED_'$i'"))' ;; esac
+      i=$((i + 1))
+    done
+    profile+=')'
+    # SSH agents: the per-user launchd socket folders, and the parent's agent socket.
+    profile+=$'\n(deny network-outbound (regex #"^/private/tmp/com\\.apple\\.launchd\\.[^/]+/")'
+    i=0
+    for s in ${agent_socks[@]+"${agent_socks[@]}"}; do
+      params+=(-D "AGENT_SOCK_$i=$s"); profile+=$'\n  (literal (param "AGENT_SOCK_'$i'"))'; i=$((i + 1))
+    done
+    profile+=')'
+    # No inspecting other processes (pid info, paths, open files); own children are fine.
+    profile+=$'\n(deny process-info*)\n(allow process-info* (target self))\n(allow process-info* (target children))'
+    profile+=$'\n(deny mach-lookup (global-name "com.apple.SecurityServer"))'
+    sandbox=(/usr/bin/sandbox-exec "${params[@]}" -p "$profile")
   else
     warn "sandbox-exec not found; checks run without the credential-path sandbox"
   fi
 elif command -v bwrap >/dev/null 2>&1; then
-  if bwrap --dev-bind / / true >/dev/null 2>&1; then
-    sandbox=(bwrap --dev-bind / / --die-with-parent)
-    for d in "${cred_dirs[@]}"; do [ -d "$sandbox_home/$d" ] && sandbox+=(--tmpfs "$sandbox_home/$d"); done
-    for f in "${cred_files[@]}"; do [ -f "$sandbox_home/$f" ] && sandbox+=(--ro-bind /dev/null "$sandbox_home/$f"); done
+  bw=(bwrap --dev-bind / / --die-with-parent)
+  isolate=(--unshare-pid --proc /proc --unshare-ipc)
+  if bwrap --dev-bind / / "${isolate[@]}" true >/dev/null 2>&1; then
+    sandbox=("${bw[@]}" "${isolate[@]}")
+  elif bwrap --dev-bind / / true >/dev/null 2>&1; then
+    warn "bwrap cannot create a pid namespace here; checks can see other processes"
+    sandbox=("${bw[@]}")
   else
     warn "bwrap cannot start here; checks run without the credential-path sandbox"
+  fi
+  if [ ${#sandbox[@]} -gt 0 ]; then
+    # Mounts follow symlinks, so each listed path is masked at its resolved location.
+    for entry in "${cred_paths[@]}"; do
+      p="$sandbox_home/${entry%/}"
+      [ -e "$p" ] || continue
+      r=$(resolve "$p") || continue
+      if [ -d "$r" ]; then sandbox+=(--tmpfs "$r"); elif [ -f "$r" ]; then sandbox+=(--ro-bind /dev/null "$r"); fi
+    done
+    for r in ${resolved[@]+"${resolved[@]}"}; do
+      case "$r" in d:*) sandbox+=(--tmpfs "${r#d:}") ;; *) sandbox+=(--ro-bind /dev/null "${r#f:}") ;; esac
+    done
+    for s in ${agent_socks[@]+"${agent_socks[@]}"}; do [ -S "$s" ] && sandbox+=(--ro-bind /dev/null "$s"); done
   fi
 else
   warn "bwrap not found; checks run without the credential-path sandbox"
