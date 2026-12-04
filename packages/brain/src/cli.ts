@@ -8,7 +8,7 @@ import { loadConfig } from './config.js';
 import { loadProfiles, matchProfiles } from './profiles.js';
 import { buildRules } from './rules.js';
 import { scoreRound, validateChecklist } from './checklist.js';
-import { decideNext } from './stop.js';
+import { decideNext, type NeedsOwnerMarker } from './stop.js';
 import { checkDiff, checkText } from './outgoing.js';
 import { escapeReport } from './escape.js';
 import type { Config } from './types.js';
@@ -114,11 +114,23 @@ program.command('score').requiredOption('--checklist <file>').requiredOption('--
     process.exitCode = score.gatesPassed ? 0 : 1;
   });
 
+// The first existing needs-owner marker file, or undefined. Its first line is the reason.
+function needsOwnerMarker(files: string[]): NeedsOwnerMarker | undefined {
+  for (const f of files) {
+    if (!existsSync(f)) continue;
+    let reason = '';
+    try { reason = readFileSync(f, 'utf8').split('\n')[0]!.trim(); } catch { /* exists but unreadable: still a stop */ }
+    return { reason: reason || `needs-owner marker ${f}` };
+  }
+  return undefined;
+}
+
 program.command('next').requiredOption('--history <file>').option('--config <file>')
+  .option('--needs-owner-marker <file>', 'stop for the owner if this file exists (repeatable)', collect, [] as string[])
   .action(o => {
     const history = readJson(o.history);
     if (!Array.isArray(history)) throw new BadInput(`Invalid history ${o.history}: must be an array`);
-    const decision = decideNext(history, resolveConfig(o.config).limits);
+    const decision = decideNext(history, resolveConfig(o.config).limits, needsOwnerMarker(o.needsOwnerMarker));
     out(decision);
     process.exitCode = decision.action === 'finish' ? 0 : 1;
   });

@@ -49,6 +49,14 @@ describe('decideNext', () => {
       failed: [{ id: 'checks-pass', pass: false, reason: 'lint fails' }, { id: 'docs', pass: false, reason: 'no test command documented' }] };
     expect(decideNext([failing], limits)).toEqual({ action: 'continue', reason: 'first-round' });
   });
+  it('a needs-owner marker stops for the owner, even when the grader wrote another reason or the round scored 10', () => {
+    const lint: RoundScore = { score: 6, gatesPassed: false, missing: [],
+      failed: [{ id: 'checks-pass', pass: false, reason: 'lint fails' }] };
+    const marker = { reason: 'checks changed git hooks — needs owner' };
+    expect(decideNext([lint], limits, marker)).toEqual({ action: 'stop', reason: 'needs-owner', detail: marker.reason });
+    expect(decideNext([r(10)], limits, marker)).toEqual({ action: 'stop', reason: 'needs-owner', detail: marker.reason });
+    expect(decideNext([lint], limits)).toEqual({ action: 'continue', reason: 'first-round' });
+  });
   it('throws on empty history', () => {
     expect(() => decideNext([], limits)).toThrow(/empty/);
   });

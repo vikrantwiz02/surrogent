@@ -146,6 +146,26 @@ describe('surrogent-brain cli', () => {
     expect(JSON.parse(c.stdout)).toEqual({ action: 'stop', reason: 'round-limit' });
   });
 
+  it('next --needs-owner-marker: an existing marker stops for the owner whatever the history says', async () => {
+    const e = withPath(setup());
+    const ten = { score: 10, gatesPassed: true, failed: [], missing: [] };
+    const lint = { score: 6, gatesPassed: false, missing: [], failed: [{ id: 'checks-pass', pass: false, reason: 'lint fails' }] };
+    write(join(e.root, 'h1.json'), JSON.stringify([ten]));
+    write(join(e.root, 'h2.json'), JSON.stringify([lint]));
+    const marker = join(e.root, 'run', 'needs-owner');
+    write(marker, 'checks changed git hooks — needs owner\nthe git dir moved\n');
+    const absent = join(e.root, 'state', 'needs-owner-x');
+    for (const h of ['h1.json', 'h2.json']) {
+      const r = await run(e, ['next', '--history', join(e.root, h), '--needs-owner-marker', absent, '--needs-owner-marker', marker]);
+      expect(r.exitCode).toBe(1);
+      expect(JSON.parse(r.stdout)).toEqual({ action: 'stop', reason: 'needs-owner', detail: 'checks changed git hooks — needs owner' });
+    }
+    // Only markers that exist count.
+    const c = await run(e, ['next', '--history', join(e.root, 'h1.json'), '--needs-owner-marker', absent]);
+    expect(c.exitCode).toBe(0);
+    expect(JSON.parse(c.stdout)).toEqual({ action: 'finish', reason: 'ten' });
+  });
+
   it('check-text exits 1 on attribution', async () => {
     const e = withPath(setup());
     const r = await run(e, ['check-text'], { input: 'Fix bug\n\nCo-Authored-By: Claude <x@example.com>\n' });
