@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync, realpathSync } from 'node:fs';
+import { unlinkSync, existsSync, readFileSync, symlinkSync, mkdirSync, mkdtempSync, rmSync, writeFileSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -59,6 +59,22 @@ describe('snapshotAt', () => {
   });
 });
 
+describe('snapshot fidelity', () => {
+  it('ignores export-ignore and export-subst', async () => {
+    const r = join(tmp, 'attr'); mkdirSync(r);
+    git(r, 'init', '-q');
+    writeFileSync(join(r, '.gitattributes'), 'secret.txt export-ignore\nsubst.txt export-subst\n');
+    writeFileSync(join(r, 'secret.txt'), 's\n');
+    writeFileSync(join(r, 'subst.txt'), '$Format:%H %D$\n');
+    git(r, 'add', '-A'); git(r, 'commit', '-qm', 'a');
+    const cache = await cacheRepo(r, cacheDir);
+    const dest = join(tmp, 'attr-snap');
+    await snapshotAt(cache, git(r, 'rev-parse', 'HEAD'), dest);
+    expect(existsSync(join(dest, 'secret.txt'))).toBe(true);
+    expect(readFileSync(join(dest, 'subst.txt'), 'utf8')).toBe('$Format:%H %D$\n');
+  });
+});
+
 describe('cacheRepo', () => {
   it('reuses the bare clone and fetches new commits', async () => {
     const a = await cacheRepo(repo, cacheDir);
@@ -89,18 +105,60 @@ describe('validateTask', () => {
   });
 });
 
+describe('validateTask overlay and safety', () => {
+  it('valid when the hidden test exists on base with different passing content', async () => {
+    const r = join(tmp, 'overlay'); mkdirSync(join(r, 'tests'), { recursive: true });
+    git(r, 'init', '-q');
+    writeFileSync(join(r, 'value.txt'), 'bug\n');
+    writeFileSync(join(r, 'tests/test.sh'), 'true\n');
+    git(r, 'add', '-A'); git(r, 'commit', '-qm', 'b');
+    const b = git(r, 'rev-parse', 'HEAD');
+    writeFileSync(join(r, 'value.txt'), 'fixed\n');
+    writeFileSync(join(r, 'tests/test.sh'), 'grep -qx fixed value.txt\n');
+    git(r, 'add', '-A'); git(r, 'commit', '-qm', 'f');
+    expect(await validateTask(task({ repo: r, base: b, fix: git(r, 'rev-parse', 'HEAD') }), cacheDir)).toEqual({ valid: true });
+  });
+  it('refuses a symlinked directory in the snapshot and writes nothing outside', async () => {
+    const outside = join(tmp, 'outside'); mkdirSync(outside);
+    const r = join(tmp, 'sym'); mkdirSync(r);
+    git(r, 'init', '-q');
+    symlinkSync(outside, join(r, 'tests'));
+    git(r, 'add', '-A'); git(r, 'commit', '-qm', 'b');
+    const b = git(r, 'rev-parse', 'HEAD');
+    git(r, 'rm', '-q', '--cached', 'tests'); unlinkSync(join(r, 'tests'));
+    mkdirSync(join(r, 'tests')); writeFileSync(join(r, 'tests/test.sh'), 'false\n');
+    git(r, 'add', '-A'); git(r, 'commit', '-qm', 'f');
+    await expect(validateTask(task({ repo: r, base: b, fix: git(r, 'rev-parse', 'HEAD') }), cacheDir)).rejects.toThrow(/symlink/);
+    expect(existsSync(join(outside, 'test.sh'))).toBe(false);
+  });
+});
+
 describe('loadTasks', () => {
   it('empty test_command rejected at load, naming the task id', () => {
     const d = join(tmp, 'tasks'); mkdirSync(d);
     writeFileSync(join(d, 'bad.yml'), [
-      'id: bad-1', 'repo: x', 'base: a', 'fix: b', 'issue: i', 'test_files: [t.sh]',
+      'id: bad-1', 'repo: x', `base: ${'a'.repeat(40)}`, `fix: ${'b'.repeat(40)}`, 'issue: i', 'test_files: [t.sh]',
       'test_command: ""', 'kind: bugfix'].join('\n'));
     expect(() => loadTasks(d)).toThrow(/bad-1/);
+  });
+  const yamlWith = (extra: string) => [
+    'id: p-1', 'repo: x', `base: ${'a'.repeat(40)}`, `fix: ${'b'.repeat(40)}`, 'issue: i',
+    extra, 'test_command: sh t.sh', 'kind: bugfix'].join('\n');
+  it('rejects ".." and absolute test_files', () => {
+    for (const bad of ['test_files: ["../x.sh"]', 'test_files: ["a/../../x.sh"]', 'test_files: ["/etc/x.sh"]']) {
+      const d = mkdtempSync(join(tmp, 'tf-')); writeFileSync(join(d, 'a.yml'), yamlWith(bad));
+      expect(() => loadTasks(d), bad).toThrow(/p-1/);
+    }
+  });
+  it('rejects short shas', () => {
+    const d = mkdtempSync(join(tmp, 'sha-'));
+    writeFileSync(join(d, 'a.yml'), yamlWith('test_files: [t.sh]').replace(`base: ${'a'.repeat(40)}`, 'base: abc123'));
+    expect(() => loadTasks(d)).toThrow(/p-1.*40-hex/);
   });
   it('loads a valid task', () => {
     const d = join(tmp, 'tasks-ok'); mkdirSync(d);
     writeFileSync(join(d, 'a.yaml'), [
-      'id: ok-1', 'repo: x', 'base: a', 'fix: b', 'issue: i', 'test_files: [t.sh]',
+      'id: ok-1', 'repo: x', `base: ${'a'.repeat(40)}`, `fix: ${'b'.repeat(40)}`, 'issue: i', 'test_files: [t.sh]',
       'test_command: sh t.sh', 'kind: feature'].join('\n'));
     expect(loadTasks(d).map((t) => t.id)).toEqual(['ok-1']);
   });

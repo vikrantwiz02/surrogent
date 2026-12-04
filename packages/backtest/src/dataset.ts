@@ -3,13 +3,18 @@ import { join } from 'node:path';
 import { parse } from 'yaml';
 import { z } from 'zod';
 
+const safePath = z.string().min(1).refine(
+  (p) => !p.includes('\0') && !p.startsWith('/') && !/^[A-Za-z]:/.test(p) && !p.split(/[\\/]/).includes('..'),
+  'must be a relative path without ".." segments',
+);
+
 const taskSchema = z.object({
   id: z.string().min(1),
   repo: z.string().min(1),
-  base: z.string().min(1),
-  fix: z.string().min(1),
+  base: z.string().regex(/^[0-9a-f]{40}$/, 'must be a full 40-hex sha'),
+  fix: z.string().regex(/^[0-9a-f]{40}$/, 'must be a full 40-hex sha'),
   issue: z.string().min(1),
-  test_files: z.array(z.string().min(1)).min(1),
+  test_files: z.array(safePath).min(1),
   test_command: z.string().trim().min(1),
   setup_command: z.string().optional(),
   kind: z.enum(['bugfix', 'feature', 'tests', 'docs', 'review']),

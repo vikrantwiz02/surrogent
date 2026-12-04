@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, readdirSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { execa } from 'execa';
 
@@ -18,16 +19,27 @@ export async function cacheRepo(url: string, cacheDir: string): Promise<string> 
   return path;
 }
 
-// Writes the tree at `sha` into `dest` with one local commit "base" and no other history.
+// Writes the exact tree of `sha` into `dest` (no export-ignore/export-subst) with one
+// local commit "base" and no other history.
 export async function snapshotAt(cachePath: string, sha: string, dest: string): Promise<void> {
   if (existsSync(dest) && readdirSync(dest).length > 0) throw new Error(`snapshot dest is not empty: ${dest}`);
   mkdirSync(dest, { recursive: true });
-  const archive = execa('git', ['-C', cachePath, 'archive', sha], { encoding: 'buffer', buffer: true });
-  const { stdout } = await archive;
-  await execa('tar', ['-x', '-C', dest], { input: stdout });
-  await execa('git', ['init', '-q'], { cwd: dest });
-  await execa('git', ['add', '-A'], { cwd: dest });
+  const absDest = realpathSync(dest);
+  const tmp = mkdtempSync(join(tmpdir(), 'surrogent-index-'));
+  try {
+    const env = { GIT_INDEX_FILE: join(tmp, 'index'), GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
+    const gd = ['--git-dir', resolve(cachePath), '--work-tree', absDest, '-c', 'core.autocrlf=false'];
+    await execa('git', [...gd, 'read-tree', sha], { env });
+    await execa('git', [...gd, 'checkout-index', '-a'], { env });
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+  // Isolated config: no global excludes, hooks or template dir can change or act on the snapshot.
+  const iso = { GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
+  await execa('git', ['init', '-q', '--template='], { cwd: dest, env: iso });
+  await execa('git', ['add', '-A'], { cwd: dest, env: iso });
   // Throwaway local repo, never pushed: neutral identity.
   await execa('git', ['-c', 'user.name=surrogent-snapshot', '-c', 'user.email=snapshot@localhost',
-    '-c', 'commit.gpgsign=false', 'commit', '-q', '--allow-empty', '-m', 'base'], { cwd: dest });
+    '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', 'commit', '-q', '--no-verify',
+    '--allow-empty', '-m', 'base'], { cwd: dest, env: iso });
 }

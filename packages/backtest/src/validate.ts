@@ -1,10 +1,31 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execa } from 'execa';
 import type { BacktestTask } from './dataset.js';
 import { cacheRepo, snapshotAt } from './snapshot.js';
+
+// Writes `data` at base/rel without following symlinks or leaving base.
+function safeWrite(base: string, rel: string, data: Buffer): void {
+  const realBase = realpathSync(base);
+  const parts = rel.split('/').filter(Boolean);
+  let cur = realBase;
+  for (const part of parts.slice(0, -1)) {
+    cur = join(cur, part);
+    let st;
+    try { st = lstatSync(cur); } catch { mkdirSync(cur); continue; }
+    if (st.isSymbolicLink() || !st.isDirectory()) throw new Error(`refusing to write test file through symlink or non-directory: ${rel}`);
+  }
+  const parent = realpathSync(cur);
+  if (parent !== realBase && !parent.startsWith(realBase + sep)) throw new Error(`test file escapes snapshot: ${rel}`);
+  const target = join(parent, parts[parts.length - 1]);
+  try {
+    if (lstatSync(target).isDirectory()) throw new Error(`test file path is a directory: ${rel}`);
+    rmSync(target, { force: true });
+  } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e; }
+  writeFileSync(target, data, { flag: 'wx' });
+}
 
 const here = dirname(fileURLToPath(import.meta.url));
 
@@ -42,8 +63,7 @@ export async function validateTask(task: BacktestTask, cacheDir: string): Promis
     const base = join(tmp, 'base');
     await snapshotAt(cache, task.base, base);
     for (const [f, data] of Object.entries(contents)) {
-      mkdirSync(dirname(join(base, f)), { recursive: true });
-      writeFileSync(join(base, f), data);
+      safeWrite(base, f, data);
     }
     if (await setupAndTest(base, task)) return { valid: false, reason: 'hidden tests already pass on base' };
     const fix = join(tmp, 'fix');
