@@ -5,11 +5,18 @@
   "type": "module",
   "scripts": {
     "test": "vitest run",
-    "build": "tsc -p ."
+    "build": "tsc -p tsconfig.build.json && chmod +x dist/cli.js"
   },
   "dependencies": {
     "picomatch": "^4.0.0",
     "yaml": "^2.6.0",
-    "zod": "^3.23.0"
+    "zod": "^3.23.0",
+    "commander": "^12.1.0"
+  },
+  "bin": {
+    "surrogent-brain": "dist/cli.js"
+  },
+  "devDependencies": {
+    "execa": "^9.5.0"
   }
 }
