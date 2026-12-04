@@ -43,5 +43,21 @@ newrepo; echo "zorblax" > doc.md; git add -A
 SURROGENT_LEAK_TERMS="$tmp/missing.txt" run
 if [ "$code" -eq 0 ] && echo "$out" | grep -q "NOTICE"; then ok "missing terms file skips terms check"; else bad "missing terms file: $out"; fi
 
+# Errors must not be reported as a pass: a grep that fails with status 2.
+newrepo; echo "hello" > doc.md; git add -A
+mkdir "$tmp/shim"; printf '#!/bin/sh\nexit 2\n' > "$tmp/shim/grep"; chmod +x "$tmp/shim/grep"
+set +e; out=$(PATH="$tmp/shim:$PATH" "$check" 2>&1); code=$?; set -e
+if [ "$code" -eq 2 ] && echo "$out" | grep -q "ERROR: grep failed" && ! echo "$out" | grep -q "passed"; then ok "grep error fails loudly"; else bad "grep error fails loudly: code=$code $out"; fi
+
+# Require mode: missing or empty terms file is an error; present file works.
+newrepo; git add -A
+SURROGENT_REQUIRE_TERMS=1 SURROGENT_LEAK_TERMS="$tmp/missing.txt" run
+if [ "$code" -eq 1 ] && echo "$out" | grep -q "SURROGENT_REQUIRE_TERMS"; then ok "require mode: missing terms fails"; else bad "require missing: $out"; fi
+: > "$tmp/empty.txt"
+SURROGENT_REQUIRE_TERMS=1 SURROGENT_LEAK_TERMS="$tmp/empty.txt" run
+if [ "$code" -eq 1 ] && echo "$out" | grep -q "SURROGENT_REQUIRE_TERMS"; then ok "require mode: empty terms fails"; else bad "require empty: $out"; fi
+SURROGENT_REQUIRE_TERMS=1 run
+[ "$code" -eq 0 ] && ok "require mode: terms present passes" || bad "require present: $out"
+
 echo "$pass passed, $failn failed"
 [ "$failn" -eq 0 ]

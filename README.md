@@ -67,7 +67,7 @@ Planned program profiles:
 
 ## Keeping private things out
 
-`scripts/leak-check.sh` fails if a tracked file is named `*.local.md`, contains a secret pattern, or contains a term from a private terms list (`$SURROGENT_LEAK_TERMS`, default `../Surrogent-personal/leak-terms.txt`). Run `scripts/install-hooks.sh` to run it before every push. CI runs it too, without the terms list.
+`scripts/leak-check.sh` fails if a tracked file is named `*.local.md`, contains a secret pattern, or contains a term from a private terms list (`$SURROGENT_LEAK_TERMS`, default `../Surrogent-personal/leak-terms.txt`). Run `scripts/install-hooks.sh` to run it before every push. CI runs it too. Store the terms as a GitHub Actions secret named `LEAK_TERMS` (one term per line); pushes require it, while fork pull requests, which get no secrets, skip the terms check with a notice.
 
 ## License
 

@@ -116,7 +116,7 @@ profiles/<name>/
   notes/         optional: commands, PR template notes, links
 ```
 
-Matching is automatic from the repository and folder; profiles stack (a `django/django` task gets the GSoC program profile and Django's project profile). The owner can also name a profile on a task. When two layers conflict, the task's checklist shows which rule won and from which layer. Employer profiles are written by their owner and kept in a private overlay (5.3); program profiles start from each program's published rules.
+Matching is automatic from the repository and folder; profiles stack (an `example-org/example-repo` task gets a program profile and that project's own profile). The owner can also name a profile on a task. When two layers conflict, the task's checklist shows which rule won and from which layer. Employer profiles are written by their owner and kept in a private overlay (5.3); program profiles start from each program's published rules.
 
 The skill and the app read the same profile folders, so profiles are written once.
 
@@ -395,7 +395,7 @@ Desktop                                              Phone
 ┌ Surrogent ─────────────────────────────────────┐   ┌──────────────────────┐
 │ ● 2 running   ◐ 1 waiting    $1.84 / $10 today  │   │ Inbox (1)            │
 ├────────────┬───────────────────────────────────┤   │ ┌──────────────────┐ │
-│ Home       │ django/django · Paginator   9/10  │   │ │ PR draft  9/10   │ │
+│ Home       │ example-org/repo · Task   9/10   │   │ │ PR draft  9/10   │ │
 │ Inbox  1   │ Round 3 of 5 · $0.62               │   │ │ tests ✓ lint ✓   │ │
 │ Tasks      │ ✓ tests pass  ✓ PR template        │   │ │ AI policy: ...   │ │
 │ Schedules  │ ✗ release note missing (-1)        │   │ │ [Approve] [Edit] │ │

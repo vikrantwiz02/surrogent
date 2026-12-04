@@ -8,4 +8,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: scripts/test-leak-check.sh
-      - run: scripts/leak-check.sh
+      - name: Leak check
+        env:
+          LEAK_TERMS: ${{ secrets.LEAK_TERMS }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          terms="$RUNNER_TEMP/leak-terms.txt"
+          printf '%s\n' "$LEAK_TERMS" > "$terms"
+          export SURROGENT_LEAK_TERMS="$terms"
+          # Fork pull requests have no secrets, so only pushes require the terms.
+          if [ "$EVENT_NAME" = "push" ]; then export SURROGENT_REQUIRE_TERMS=1; fi
+          scripts/leak-check.sh
