@@ -1,0 +1,4 @@
+- id: gsoc-proposal
+  text: Link the proposal
+  weight: 3
+  gate: false

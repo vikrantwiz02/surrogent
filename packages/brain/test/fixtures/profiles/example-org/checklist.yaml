@@ -1,0 +1,4 @@
+- id: eo-tests
+  text: Add tests
+  weight: 4
+  gate: true

@@ -1,0 +1,104 @@
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import picomatch from 'picomatch';
+import { parse } from 'yaml';
+import { z } from 'zod';
+import { expandHome } from './config.js';
+import type { ChecklistItem, MatchContext, Profile } from './types.js';
+
+const layers = ['safety', 'universal', 'personal', 'program', 'org', 'project', 'task'] as const;
+const matchSchema = z.object({
+  layer: z.enum(['program', 'org']),
+  repos: z.array(z.string()).default([]),
+  folders: z.array(z.string()).default([]),
+});
+const itemSchema = z.object({
+  id: z.string().min(1),
+  text: z.string().min(1),
+  weight: z.number().int().min(1).max(5),
+  gate: z.boolean(),
+  overrides: z.string().optional(),
+});
+const checklistSchema = z.array(itemSchema);
+
+function readYaml<T>(file: string, schema: z.ZodType<T, z.ZodTypeDef, unknown>, empty?: unknown): T {
+  let raw: unknown;
+  try {
+    raw = parse(readFileSync(file, 'utf8'));
+  } catch (e) {
+    throw new Error(`Cannot read ${file}: ${(e as Error).message}`);
+  }
+  if (raw === null || raw === undefined) raw = empty;
+  const r = schema.safeParse(raw);
+  if (!r.success) {
+    const issues = r.error.issues.map(i => `${i.path.join('.') || '(root)'}: ${i.message}`).join('; ');
+    throw new Error(`Invalid ${file}: ${issues}`);
+  }
+  return r.data;
+}
+
+function loadOne(dir: string, name: string): Profile {
+  const match = readYaml(join(dir, 'match.yaml'), matchSchema);
+  const rulesPath = join(dir, 'rules.md');
+  if (!existsSync(rulesPath)) throw new Error(`Missing rules.md: ${rulesPath}`);
+  const checklistPath = join(dir, 'checklist.yaml');
+  const items = existsSync(checklistPath) ? readYaml(checklistPath, checklistSchema, []) : [];
+  const checklist: ChecklistItem[] = items.map(i => ({ ...i, layer: match.layer, source: name }));
+  return {
+    name,
+    layer: match.layer,
+    dir,
+    match: { repos: match.repos, folders: match.folders },
+    rules: readFileSync(rulesPath, 'utf8'),
+    checklist,
+  };
+}
+
+function merge(base: Profile, over: Profile): Profile {
+  const checklist = [...base.checklist];
+  for (const item of over.checklist) {
+    const i = checklist.findIndex(c => c.id === item.id);
+    if (i >= 0) checklist[i] = item;
+    else checklist.push(item);
+  }
+  const union = (a: string[], b: string[]) => [...new Set([...a, ...b])];
+  return {
+    ...base,
+    match: {
+      repos: union(base.match.repos, over.match.repos),
+      folders: union(base.match.folders, over.match.folders),
+    },
+    rules: `${base.rules.trimEnd()}\n\n## Owner additions\n\n${over.rules.trimStart()}`,
+    checklist,
+  };
+}
+
+export function loadProfiles(dirs: string[]): Profile[] {
+  const byName = new Map<string, Profile>();
+  for (const root of dirs) {
+    if (!existsSync(root) || !statSync(root).isDirectory()) continue;
+    const names = readdirSync(root, { withFileTypes: true })
+      .filter(d => d.isDirectory() && !d.name.startsWith('_'))
+      .map(d => d.name)
+      .sort();
+    for (const name of names) {
+      const p = loadOne(join(root, name), name);
+      const prev = byName.get(name);
+      byName.set(name, prev ? merge(prev, p) : p);
+    }
+  }
+  return [...byName.values()];
+}
+
+export function matchProfiles(profiles: Profile[], ctx: MatchContext): Profile[] {
+  const named = new Set(ctx.named ?? []);
+  const hit = profiles.filter(p => {
+    if (named.has(p.name)) return true;
+    if (ctx.repo !== undefined && p.match.repos.some(g => picomatch.isMatch(ctx.repo!, g))) return true;
+    if (ctx.folder !== undefined &&
+        p.match.folders.some(g => picomatch.isMatch(ctx.folder!, expandHome(g), { dot: true }))) return true;
+    return false;
+  });
+  const rank = (p: Profile) => layers.indexOf(p.layer);
+  return hit.sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name));
+}
