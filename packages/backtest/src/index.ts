@@ -6,3 +6,4 @@ export * from './run.js';
 export * from './judge.js';
 export * from './report.js';
 export * from './harvest.js';
+export * from './home.js';

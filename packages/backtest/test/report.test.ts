@@ -55,6 +55,18 @@ describe('buildReport', () => {
     expect(stat(r, 'reviewer2')).toMatchObject({ defectiveSeen: 1, caught: 1 });
   });
 
+  it('broken runs are excluded from rates, listed, and their cost is in the total', () => {
+    const r = buildReport([run({ id: 'wrecked', broken: true, brokenReason: 'snapshot damaged', finished: true, roundPass: [], costUsd: 5 }),
+      run({ id: 'fine', costUsd: 1 })]);
+    expect(r.runs).toBe(1);
+    expect(r.broken).toEqual([{ id: 'wrecked', reason: 'snapshot damaged' }]);
+    expect(r.observedEscape.claimedDone).toBe(0);
+    expect(r.avgCost).toBe(1);
+    expect(r.totalCost).toBe(6);
+    expect(renderMarkdown(r)).toContain('wrecked');
+    expect(renderMarkdown(r)).toContain('does not sandbox the network');
+  });
+
   it('renders readable markdown', () => {
     const r = buildReport([run({ id: 'dirty', contaminated: true }), run({ finished: true })]);
     const md = renderMarkdown(r);

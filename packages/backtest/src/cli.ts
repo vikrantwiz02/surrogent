@@ -25,9 +25,10 @@ program.command('validate').requiredOption('--tasks <dir>').option('--cache <dir
 
 program.command('run').requiredOption('--tasks <dir>').option('--out <dir>', 'output folder', 'backtest-out')
   .option('--cache <dir>', 'repo cache', defaultCache).option('--limit <n>', 'run only the first n tasks', (v) => Number.parseInt(v, 10))
-  .option('--model <m>').option('--yes-cost', 'allow more than 10 tasks (spending is not capped)')
-  .action(async (o: { tasks: string; out: string; cache: string; limit?: number; model?: string; yesCost?: boolean }) => {
-    await runBacktest(loadTasks(o.tasks), { cacheDir: o.cache, outDir: o.out, model: o.model, limit: o.limit, yesCost: o.yesCost });
+  .option('--model <m>').option('--overlay <path>', 'private overlay passed to install.sh').option('--yes-cost', 'allow more than 10 tasks (spending is not capped)')
+  .action(async (o: { tasks: string; out: string; cache: string; limit?: number; model?: string; overlay?: string; yesCost?: boolean }) => {
+    if (!process.env.ANTHROPIC_API_KEY) throw new Error('ANTHROPIC_API_KEY is not set. The backtest runs claude in a clean HOME and authenticates only through that variable; export it and try again.');
+    await runBacktest(loadTasks(o.tasks), { cacheDir: o.cache, outDir: o.out, model: o.model, overlay: o.overlay, limit: o.limit, yesCost: o.yesCost });
   });
 
 program.command('report').requiredOption('--out <dir>').action((o: { out: string }) => {

@@ -55,7 +55,8 @@ describe('runTask', () => {
     expect(c.env.SURROGENT_MODE).toBe('backtest');
     expect(c.env.SURROGENT_RUN_DIR).toBe(join(outDir, 'r1', 'run'));
     expect(c.env.ANTHROPIC_API_KEY).toBe('k');
-    for (const k of ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'SSH_AUTH_SOCK']) expect(c.env[k]).toBeUndefined();
+    for (const k of ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN']) expect(c.env[k]).toBe('disabled-by-surrogent-backtest');
+    expect(c.env.SSH_AUTH_SOCK).toBeUndefined();
     expect(r).toMatchObject({ id: 'r1', costUsd: 1.25, finished: true, contaminated: false });
     expect(r.rounds).toHaveLength(2);
     expect(r.rounds.map((s) => git(join(outDir, 'r1', 'snapshot'), 'log', '-1', '--format=%s', s))).toEqual(['surrogent round 1', 'surrogent round 2']);
@@ -92,13 +93,15 @@ describe('claude invocation hardening', () => {
   it('builds the env from an allowlist: no extra variables', () => {
     const parent = { PATH: '/bin', HOME: '/h', LANG: 'C', LC_ALL: 'C', TERM: 'x', TMPDIR: '/t', USER: 'u', LOGNAME: 'u', SHELL: '/bin/sh',
       ANTHROPIC_API_KEY: 'k', GH_TOKEN: 'a', GITHUB_TOKEN: 'b', AWS_SECRET_ACCESS_KEY: 'c', NPM_TOKEN: 'd', SSH_AUTH_SOCK: '/s', EDITOR: 'vi' };
-    const env = buildEnv(parent, '/run', '/gh');
-    expect(Object.keys(env).sort()).toEqual(['ANTHROPIC_API_KEY', 'GH_CONFIG_DIR', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0', 'GIT_CONFIG_KEY_1',
+    const env = buildEnv(parent, { runDir: '/run', ghConfigDir: '/gh' });
+    expect(Object.keys(env).sort()).toEqual(['ANTHROPIC_API_KEY', 'GH_CONFIG_DIR', 'GH_ENTERPRISE_TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0', 'GIT_CONFIG_KEY_1',
       'GIT_CONFIG_KEY_2', 'GIT_CONFIG_KEY_3', 'GIT_CONFIG_KEY_4', 'GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_VALUE_0', 'GIT_CONFIG_VALUE_1',
       'GIT_CONFIG_VALUE_2', 'GIT_CONFIG_VALUE_3', 'GIT_CONFIG_VALUE_4', 'GIT_TERMINAL_PROMPT', 'HOME', 'LANG', 'LC_ALL', 'LOGNAME', 'PATH',
       'SHELL', 'SURROGENT_MODE', 'SURROGENT_RUN_DIR', 'TERM', 'TMPDIR', 'USER']);
     expect(env).toMatchObject({ GH_CONFIG_DIR: '/gh', SURROGENT_RUN_DIR: '/run', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_KEY_0: 'credential.helper', GIT_CONFIG_VALUE_0: '' });
-    expect(buildEnv({ PATH: '/bin' }, '/r', '/g').ANTHROPIC_API_KEY).toBeUndefined();
+    for (const k of ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN']) expect(env[k]).toBe('disabled-by-surrogent-backtest');
+    expect(Object.values(env)).not.toEqual(expect.arrayContaining(['c', 'd', '/s']));
+    expect(buildEnv({ PATH: '/bin' }, { runDir: '/r', ghConfigDir: '/g' }).ANTHROPIC_API_KEY).toBeUndefined();
   });
 
   it('passes strict empty MCP, add-dir and allow rules', async () => {
@@ -110,9 +113,56 @@ describe('claude invocation hardening', () => {
     expect(a[a.indexOf('--add-dir') + 1]).toBe(join(outDir, 'r1', 'run'));
     expect(a[a.indexOf('--permission-mode') + 1]).toBe('acceptEdits');
     const s = JSON.parse(readFileSync(join(outDir, 'r1', 'settings.json'), 'utf8')).permissions;
-    expect(s.allow).toEqual(expect.arrayContaining(['Bash', 'Edit', 'Write', 'Read', 'Agent']));
+    expect(s.allow).toEqual(expect.arrayContaining(['Bash', 'Edit', 'Write', 'Read', 'Agent', 'Skill']));
+    expect(s.deny).toContain('Bash(gh:*)');
     expect(s.deny).toContain('Bash(git push:*)');
     expect(buildSettings(join(tmp, 'cache')).permissions.deny).toEqual(s.deny);
+  });
+});
+
+describe('hermetic home, gh shim, proxies', () => {
+  it('passes the temp HOME and puts a failing gh shim first on PATH', async () => {
+    let shim = ''; let ghExit = -1; let first = '';
+    const probe: ClaudeRunner = async (call) => {
+      first = call.env.PATH!.split(':')[0];
+      shim = join(first, 'gh');
+      ghExit = (await import('node:child_process')).spawnSync(shim).status ?? -1;
+      expect(call.env.HOME).toBe('/tmp/fake-hermetic-home');
+      expect(call.env.GH_TOKEN).toBe('disabled-by-surrogent-backtest');
+      return stub()(call);
+    };
+    await runTask(task, { cacheDir: join(tmp, 'cache'), outDir: join(tmp, 'outg'), runner: probe, home: '/tmp/fake-hermetic-home' });
+    expect(first).not.toBe('');
+    expect(ghExit).toBe(1);
+    expect(existsSync(shim)).toBe(false); // removed afterwards
+  });
+  it('allows proxy and certificate variables, nothing else new', () => {
+    const env = buildEnv({ PATH: '/b', HTTPS_PROXY: 'p', https_proxy: 'p', NO_PROXY: 'n', NODE_EXTRA_CA_CERTS: 'c', SSL_CERT_FILE: 'f', SSL_CERT_DIR: 'd', ALL_PROXY: 'x' },
+      { runDir: '/r', ghConfigDir: '/g' });
+    for (const k of ['HTTPS_PROXY', 'https_proxy', 'NO_PROXY', 'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'SSL_CERT_DIR']) expect(env[k]).toBeDefined();
+    expect(env.ALL_PROXY).toBeUndefined();
+  });
+  it('shim dir comes before the parent PATH', () => {
+    expect(buildEnv({ PATH: '/usr/bin' }, { runDir: '/r', ghConfigDir: '/g', shimDir: '/shim' }).PATH).toBe('/shim:/usr/bin');
+  });
+});
+
+describe('broken runs', () => {
+  it('a damaged snapshot is recorded as broken with its cost', async () => {
+    const wreck: ClaudeRunner = async (call) => { const r = await stub()(call); rmSync(join(call.cwd, '.git'), { recursive: true, force: true }); return r; };
+    const r = await runTask(task, { cacheDir: join(tmp, 'cache'), outDir: join(tmp, 'outbk'), runner: wreck });
+    expect(r).toMatchObject({ broken: true, costUsd: 1.25, rounds: [] });
+    expect(r.brokenReason).toMatch(/snapshot/);
+    const { judgeRun } = await import('../src/run.js');
+    const j = await judgeRun(task, r, { cacheDir: join(tmp, 'cache'), outDir: join(tmp, 'outbk') });
+    expect(j.broken).toBe(true);
+  });
+  it('judging failure marks the run broken, cost kept', async () => {
+    const { judgeRun } = await import('../src/run.js');
+    const ok = await runTask(task, { cacheDir: join(tmp, 'cache'), outDir: join(tmp, 'outbj'), runner: stub() });
+    const j = await judgeRun(task, { ...ok, rounds: ['0'.repeat(40)] }, { cacheDir: join(tmp, 'cache'), outDir: join(tmp, 'outbj') });
+    expect(j).toMatchObject({ broken: true, costUsd: 1.25 });
+    expect(j.brokenReason).toMatch(/judging failed/);
   });
 });
 
@@ -131,6 +181,7 @@ describe('contamination forms', () => {
     expect(isContaminated('cd ~/zz-test-cache-never-created/x', task.fix, [home])).toBe(true);
     expect(isContaminated('ls $HOME/zz-test-cache-never-created', task.fix, [home])).toBe(true);
     expect(isContaminated('ls elsewhere', task.fix, [home])).toBe(false);
+    expect(isContaminated('see zz-test-cache-never-created in notes', task.fix, [home])).toBe(false); // bare relative form is not matched
   });
   it('scans the run folder, not only the transcript', async () => {
     const leaky: ClaudeRunner = async (call) => {
@@ -149,13 +200,20 @@ describe('cache mode safety', () => {
     chmodSync(cacheDir, 0o000);
     await runTask(task, { cacheDir, outDir: join(tmp, 'outr1'), runner: stub() });
     expect(mode(cacheDir)).toBe(0o700);
-    chmodSync(cacheDir, 0o750);
-    const g = guardCache(cacheDir); // simulates a crash: never released, sidecar left behind
-    expect(mode(cacheDir)).toBe(0);
-    process.removeAllListeners('SIGHUP'); // drop the stale handlers of the "crashed" guard
+    chmodSync(cacheDir, 0o000);
+    // A crashed run left a sidecar with a dead pid and the original mode.
+    writeFileSync(join(tmp, '.cache.mode'), '999999999 750\n');
     await runTask(task, { cacheDir, outDir: join(tmp, 'outr2'), runner: stub() });
     expect(mode(cacheDir)).toBe(0o750);
+  });
+
+  it('refuses to repair a cache whose guard is held by a live pid', () => {
+    const cacheDir = join(tmp, 'cache'); chmodSync(cacheDir, 0o755);
+    const g = guardCache(cacheDir, () => undefined);
+    expect(() => guardCache(cacheDir)).toThrow(new RegExp(`in use by run ${process.pid}`));
+    expect(mode(cacheDir)).toBe(0);
     g.release();
+    expect(mode(cacheDir)).toBe(0o755);
   });
 
   it('restores the mode on SIGINT/SIGTERM/SIGHUP and re-raises', () => {
@@ -181,16 +239,17 @@ describe('cost guard', () => {
 
   it('refuses more than 10 tasks without --yes-cost', async () => {
     const lines: string[] = [];
-    await expect(runBacktest(many, { cacheDir: 'c', outDir: 'o', log: (s) => lines.push(s) }, { runTask: noRun as never, judge: noRun as never }))
+    await expect(runBacktest(many, { cacheDir: 'c', outDir: 'o', log: (s) => lines.push(s) }, { runTask: noRun as never, judge: noRun as never, prepareHome: noRun as never }))
       .rejects.toThrow(/--yes-cost/);
   });
 
   it('applies --limit before the guard, and prints running cost', async () => {
-    const lines: string[] = [];
+    const lines: string[] = []; let cleaned = 0;
     const fake = async (t: BacktestTask) => ({ id: t.id, costUsd: 2, rounds: [], finished: false, contaminated: false });
     const judge = async (_t: BacktestTask, r: { id: string; costUsd: number; rounds: string[]; finished: boolean; contaminated: boolean }) => ({ ...r, roundPass: [], layerFlags: {} as never });
-    const out = await runBacktest(many, { cacheDir: 'c', outDir: mkdtempSync(join(tmp, 'g-')), limit: 3, log: (s) => lines.push(s) }, { runTask: fake as never, judge: judge as never });
+    const out = await runBacktest(many, { cacheDir: 'c', outDir: mkdtempSync(join(tmp, 'g-')), limit: 3, log: (s) => lines.push(s) }, { runTask: fake as never, judge: judge as never, prepareHome: (async () => ({ home: '/tmp/h', cleanup: () => { cleaned++; } })) as never });
     expect(out).toHaveLength(3);
+    expect(cleaned).toBe(1);
     expect(lines.some((l) => /cost so far \$6\.00/.test(l))).toBe(true);
     expect(lines.some((l) => /average cost.*\$2\.00/i.test(l))).toBe(true);
   });

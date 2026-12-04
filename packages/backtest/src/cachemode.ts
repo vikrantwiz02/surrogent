@@ -12,12 +12,20 @@ export function repairCache(cacheDir: string): void {
   if (!existsSync(dir)) return;
   const side = sidecar(dir);
   if (existsSync(side)) {
-    const m = Number.parseInt(readFileSync(side, 'utf8').trim(), 8);
+    // Sidecar: "<pid> <mode in octal>". A live pid means another run holds the guard.
+    const parts = readFileSync(side, 'utf8').trim().split(/\s+/);
+    const pid = parts.length > 1 ? Number.parseInt(parts[0], 10) : NaN;
+    const m = Number.parseInt(parts[parts.length - 1], 8);
+    if (Number.isInteger(pid) && alive(pid)) throw new Error(`cache ${dir} is in use by run ${pid}; wait for it to finish`);
     chmodSync(dir, Number.isInteger(m) && (m & 0o700) === 0o700 ? m : 0o700);
     rmSync(side, { force: true });
   } else if ((statSync(dir).mode & 0o777) === 0) {
     chmodSync(dir, 0o700);
   }
+}
+
+function alive(pid: number): boolean {
+  try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === 'EPERM'; }
 }
 
 type Reraise = (sig: NodeJS.Signals) => void;
@@ -32,7 +40,7 @@ export function guardCache(cacheDir: string, reraise: Reraise = (s) => process.k
   const dir = resolve(cacheDir);
   repairCache(dir);
   const oldMode = statSync(dir).mode & 0o7777;
-  writeFileSync(sidecar(dir), oldMode.toString(8) + '\n');
+  writeFileSync(sidecar(dir), `${process.pid} ${oldMode.toString(8)}\n`);
   let released = false;
   const handlers = new Map<NodeJS.Signals, () => void>();
   const release = () => {

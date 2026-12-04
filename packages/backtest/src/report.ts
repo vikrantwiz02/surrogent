@@ -11,6 +11,8 @@ export interface RunResult {
   rounds: string[]; // commit shas, in round order
   finished: boolean;
   contaminated: boolean;
+  broken?: boolean; // the snapshot or its commits could not be read or judged; cost is kept
+  brokenReason?: string;
   roundNumbers?: number[]; // the <n> of "surrogent round <n>" for each sha
 }
 
@@ -33,7 +35,9 @@ export interface Report {
   escape: EscapeReport;
   avgRounds: number;
   avgCost: number;
+  totalCost: number; // every run, including contaminated and broken ones
   contaminated: string[];
+  broken: Array<{ id: string; reason: string }>;
 }
 
 function readJson(path: string): unknown {
@@ -91,7 +95,7 @@ export function layerFlags(runDir: string, roundNumbers: number[], warn: (s: str
 }
 
 export function buildReport(all: JudgedRun[]): Report {
-  const used = all.filter((r) => !r.contaminated);
+  const used = all.filter((r) => !r.contaminated && !r.broken);
   const stats = LAYERS.map((name) => ({ name, defectiveSeen: 0, caught: 0 }));
   const malformedFiles = Object.fromEntries(LAYERS.map((l) => [l, 0])) as Record<LayerName, number>;
   let solved = 0; let claimed = 0; let escaped = 0; let rounds = 0; let cost = 0;
@@ -123,7 +127,9 @@ export function buildReport(all: JudgedRun[]): Report {
     escape: escapeReport(stats),
     avgRounds: n ? rounds / n : 0,
     avgCost: n ? cost / n : 0,
+    totalCost: all.reduce((a, r) => a + r.costUsd, 0),
     contaminated: all.filter((r) => r.contaminated).map((r) => r.id),
+    broken: all.filter((r) => r.broken && !r.contaminated).map((r) => ({ id: r.id, reason: r.brokenReason ?? 'unknown' })),
   };
 }
 
@@ -137,14 +143,15 @@ export function renderMarkdown(r: Report): string {
   });
   return [
     '# Backtest report', '',
-    `Runs counted: ${r.runs} (contaminated runs are excluded from every figure below)`, '',
+    `Runs counted: ${r.runs} (contaminated and broken runs are excluded from every figure below)`, '',
     `- Solve rate: ${pct(r.solveRate)}`,
     `- Claimed-done rate: ${pct(r.claimedDoneRate)}`,
     `- Observed escape: ${r.observedEscape.escaped} of ${r.observedEscape.claimedDone} claimed-done runs failed the hidden tests`
       + ` (upper 95% bound ${pct(r.observedEscape.upper95)})`,
     `- Modelled escape (product of layer miss rates): ${pct(r.escape.escapeRate)}, upper 95% bound ${pct(r.escape.escapeUpper95)}`,
     `- Average rounds: ${r.avgRounds.toFixed(2)}`,
-    `- Average cost: $${r.avgCost.toFixed(2)}`, '',
+    `- Average cost: $${r.avgCost.toFixed(2)}`,
+    `- Total cost, all runs: $${r.totalCost.toFixed(2)}`, '',
     '## Layers', '',
     'A layer is counted in a round that failed the hidden tests and where its file exists. "Caught" means it flagged a failure.', '',
     '| layer | defective rounds seen | caught | catch rate | miss rate | miss upper 95% | malformed files |',
@@ -152,6 +159,12 @@ export function renderMarkdown(r: Report): string {
     ...rows, '',
     '## Contaminated runs (excluded)', '',
     r.contaminated.length ? r.contaminated.map((id) => `- ${id}`).join('\n') : 'None.', '',
+    '## Broken runs (excluded, cost kept in the total)', '',
+    r.broken.length ? r.broken.map((b) => `- ${b.id}: ${b.reason}`).join('\n') : 'None.', '',
+    '## Method', '',
+    '- Each `run` uses one throwaway HOME prepared by the public install.sh, so the owner\'s plugins, hooks, MCP servers, settings and memory are not loaded. Auth is ANTHROPIC_API_KEY from the environment.',
+    '- Outward paths are closed by environment and rules: no MCP servers, no gh (deny rule, a failing shim on PATH and placeholder tokens), no git credential helper or network git protocols, no inherited credentials.',
+    '- Stage 0 does not sandbox the network or absolute-path reads of the claude process itself. Raw network access and files readable by the user remain reachable; this is a known limit.', '',
     '## How layers are read', '',
     '- worker-tests, verify: flagged when `ok` is not true.',
     '- grader (score.json): flagged when `score` < 10 or `gatesPassed` is not true.',

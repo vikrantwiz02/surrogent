@@ -5,8 +5,9 @@ import { execa } from 'execa';
 import type { BacktestTask } from './dataset.js';
 import { guardCache, repairCache } from './cachemode.js';
 import { isoGit, trustedCopy } from './gitenv.js';
+import { prepareHome, type HermeticHome } from './home.js';
 import { judgeRound } from './judge.js';
-import { layerFlags, type JudgedRun, type RunResult } from './report.js';
+import { LAYERS, layerFlags, type JudgedRun, type RunResult } from './report.js';
 import { fillSettings } from './settings.js';
 import { cacheRepo, snapshotAt } from './snapshot.js';
 
@@ -14,7 +15,7 @@ export interface ClaudeCall { bin: string; args: string[]; cwd: string; env: Rec
 /** Runs claude and returns its stream-json stdout. Injectable so tests never start a real model. */
 export type ClaudeRunner = (call: ClaudeCall) => Promise<{ stdout: string }>;
 
-export interface RunOptions { cacheDir: string; outDir: string; model?: string; runner?: ClaudeRunner; claudeBin?: string }
+export interface RunOptions { cacheDir: string; outDir: string; model?: string; runner?: ClaudeRunner; claudeBin?: string; home?: string }
 
 export const defaultRunner: ClaudeRunner = async (call) => {
   // No timeout and no buffer cap: spending is not limited by default.
@@ -24,15 +25,28 @@ export const defaultRunner: ClaudeRunner = async (call) => {
 };
 
 // Allowlist, not denylist: nothing else from the parent environment reaches claude.
-const ENV_ALLOW = /^(PATH|HOME|LANG|LC_[A-Z_]+|TERM|TMPDIR|USER|LOGNAME|SHELL)$/;
+// Proxy and certificate variables are allowed so setups behind a proxy still work.
+//
+// Stage 0 limit: the claude process itself is not network-sandboxed and can read any file the
+// user can by absolute path. The boundary is environmental (no credentials, no MCP, no gh,
+// no git network protocols, a throwaway HOME), not a sandbox.
+const ENV_ALLOW = /^(PATH|HOME|LANG|LC_[A-Z_]+|TERM|TMPDIR|USER|LOGNAME|SHELL|HTTP_PROXY|HTTPS_PROXY|NO_PROXY|http_proxy|https_proxy|no_proxy|NODE_EXTRA_CA_CERTS|SSL_CERT_FILE|SSL_CERT_DIR)$/;
 
-export function buildEnv(parent: NodeJS.ProcessEnv, runDir: string, ghConfigDir: string): Record<string, string> {
+export const GH_PLACEHOLDER = 'disabled-by-surrogent-backtest';
+
+export interface EnvParts { runDir: string; ghConfigDir: string; home?: string; shimDir?: string }
+
+export function buildEnv(parent: NodeJS.ProcessEnv, parts: EnvParts): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(parent)) if (v !== undefined && ENV_ALLOW.test(k)) env[k] = v;
+  if (parts.home) env.HOME = parts.home;
+  if (parts.shimDir) env.PATH = parent.PATH ? `${parts.shimDir}:${parent.PATH}` : parts.shimDir;
   if (parent.ANTHROPIC_API_KEY) env.ANTHROPIC_API_KEY = parent.ANTHROPIC_API_KEY;
   env.SURROGENT_MODE = 'backtest';
-  env.SURROGENT_RUN_DIR = runDir;
-  env.GH_CONFIG_DIR = ghConfigDir;
+  env.SURROGENT_RUN_DIR = parts.runDir;
+  env.GH_CONFIG_DIR = parts.ghConfigDir;
+  // gh prefers a token in the environment over the keychain, so every gh call fails to authenticate.
+  for (const k of ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN']) env[k] = GH_PLACEHOLDER;
   // Git can neither use a credential helper (the empty value resets the list, so the system
   // osxkeychain helper goes too) nor reach the network; local paths still work.
   const git: Array<[string, string]> = [['credential.helper', ''], ['protocol.https.allow', 'never'],
@@ -45,11 +59,13 @@ export function buildEnv(parent: NodeJS.ProcessEnv, runDir: string, ghConfigDir:
 }
 
 // The tools the skill needs. The deny list in the settings takes precedence over these.
-export const ALLOWED_TOOLS = ['Bash', 'Edit', 'Write', 'Read', 'Agent'];
+export const ALLOWED_TOOLS = ['Bash', 'Edit', 'Write', 'Read', 'Agent', 'Skill'];
+export const EXTRA_DENY = ['Bash(gh:*)'];
 
 export function buildSettings(cacheDir: string): { permissions: { allow: string[]; deny: string[] } } {
   const s = fillSettings(cacheDir) as { permissions?: { allow?: string[]; deny?: string[] } };
-  return { ...s, permissions: { ...s.permissions, deny: s.permissions?.deny ?? [],
+  return { ...s, permissions: { ...s.permissions,
+    deny: [...new Set([...(s.permissions?.deny ?? []), ...EXTRA_DENY])],
     allow: [...new Set([...(s.permissions?.allow ?? []), ...ALLOWED_TOOLS])] } };
 }
 
@@ -118,7 +134,7 @@ export function isContaminated(text: string, fix: string, cacheDirs: string[]): 
     needles.add(c);
     if (c.startsWith(home + '/')) {
       const rel = c.slice(home.length + 1);
-      for (const form of [`~/${rel}`, `$HOME/${rel}`, `\${HOME}/${rel}`, rel]) needles.add(form);
+      for (const form of [`~/${rel}`, `$HOME/${rel}`, `\${HOME}/${rel}`]) needles.add(form);
     }
   }
   return [...needles].some((n) => text.includes(n));
@@ -141,7 +157,9 @@ export async function runTask(task: BacktestTask, opts: RunOptions): Promise<Run
   writeFileSync(mcpPath, JSON.stringify({ mcpServers: {} }) + '\n');
 
   const ghDir = mkdtempSync(join(tmpdir(), 'surrogent-gh-'));
-  const env = buildEnv(process.env, runDir, ghDir);
+  const shimDir = mkdtempSync(join(tmpdir(), 'surrogent-shim-'));
+  writeFileSync(join(shimDir, 'gh'), '#!/bin/sh\necho "gh is disabled in the surrogent backtest" >&2\nexit 1\n', { mode: 0o755 });
+  const env = buildEnv(process.env, { runDir, ghConfigDir: ghDir, home: opts.home, shimDir });
   // Variadic flags (--add-dir, --mcp-config) are each followed by another flag.
   const args = ['-p', `Use the surrogent skill to resolve this issue in this repository. Issue: ${task.issue}`,
     '--output-format', 'stream-json', '--verbose', '--permission-mode', 'acceptEdits', '--settings', settingsPath,
@@ -157,13 +175,18 @@ export async function runTask(task: BacktestTask, opts: RunOptions): Promise<Run
   } finally {
     guard.release();
     rmSync(ghDir, { recursive: true, force: true });
+    rmSync(shimDir, { recursive: true, force: true });
   }
   writeFileSync(join(taskDir, 'transcript.jsonl'), transcript.endsWith('\n') ? transcript : transcript + '\n');
 
   const contaminated = [transcript, ...runFolderText(runDir)].some((t) => isContaminated(t, task.fix, [cacheDir, realCache]));
-  const { shas, numbers } = await roundCommits(snapshot);
-  const result: RunResult = { id: task.id, costUsd: costOf(transcript), rounds: shas, finished: finishedOf(runDir),
-    contaminated, roundNumbers: numbers };
+  let rounds: { shas: string[]; numbers: number[] } = { shas: [], numbers: [] };
+  let broken: { broken: true; brokenReason: string } | undefined;
+  try { rounds = await roundCommits(snapshot); } catch (e) {
+    broken = { broken: true, brokenReason: `could not read the snapshot's commits: ${(e as Error).message.split('\n')[0]}` };
+  }
+  const result: RunResult = { id: task.id, costUsd: costOf(transcript), rounds: rounds.shas, finished: finishedOf(runDir),
+    contaminated, roundNumbers: rounds.numbers, ...broken };
   writeFileSync(join(taskDir, 'result.json'), JSON.stringify(result, null, 2) + '\n');
   return result;
 }
@@ -172,7 +195,18 @@ export async function runTask(task: BacktestTask, opts: RunOptions): Promise<Run
 export async function judgeRun(task: BacktestTask, result: RunResult, opts: { cacheDir: string; outDir: string }): Promise<JudgedRun> {
   const taskDir = join(resolve(opts.outDir), safeId(task.id));
   const roundPass: boolean[] = [];
-  for (const sha of result.rounds) roundPass.push(await judgeRound(task, join(taskDir, 'snapshot'), sha, opts.cacheDir));
+  if (!result.broken) {
+    try {
+      for (const sha of result.rounds) roundPass.push(await judgeRound(task, join(taskDir, 'snapshot'), sha, opts.cacheDir));
+    } catch (e) {
+      // The agent may have damaged the snapshot. Keep the run and its cost, but exclude it from the rates.
+      const broken = { ...result, broken: true, brokenReason: `judging failed: ${(e as Error).message.split('\n')[0]}` };
+      const empty = Object.fromEntries(LAYERS.map((l) => [l, [] as boolean[]])) as JudgedRun['layerFlags'];
+      const j: JudgedRun = { ...broken, roundPass: [], layerFlags: empty };
+      writeFileSync(join(taskDir, 'judged.json'), JSON.stringify(j, null, 2) + '\n');
+      return j;
+    }
+  }
   const { flagged, ran, malformed } = layerFlags(join(taskDir, 'run'), result.roundNumbers ?? result.rounds.map((_, i) => i + 1));
   const judged: JudgedRun = { ...result, roundPass, layerFlags: flagged, layerRan: ran, layerMalformed: malformed };
   writeFileSync(join(taskDir, 'judged.json'), JSON.stringify(judged, null, 2) + '\n');
@@ -181,14 +215,15 @@ export async function judgeRun(task: BacktestTask, result: RunResult, opts: { ca
 
 export const COST_GUARD_TASKS = 10;
 
-export interface BacktestOptions { cacheDir: string; outDir: string; model?: string; limit?: number; yesCost?: boolean; log?: (s: string) => void }
+export interface BacktestOptions { cacheDir: string; outDir: string; model?: string; limit?: number; yesCost?: boolean; overlay?: string; log?: (s: string) => void }
 export interface BacktestDeps {
   runTask: (t: BacktestTask, o: RunOptions) => Promise<RunResult>;
   judge: (t: BacktestTask, r: RunResult, o: { cacheDir: string; outDir: string }) => Promise<JudgedRun>;
+  prepareHome?: (o: { overlay?: string }) => Promise<HermeticHome>;
 }
 
 /** Runs and judges tasks one by one, printing the running cost. Refuses more than 10 tasks without yesCost. */
-export async function runBacktest(tasks: BacktestTask[], opts: BacktestOptions, deps: BacktestDeps = { runTask, judge: judgeRun }): Promise<JudgedRun[]> {
+export async function runBacktest(tasks: BacktestTask[], opts: BacktestOptions, deps: BacktestDeps = { runTask, judge: judgeRun, prepareHome }): Promise<JudgedRun[]> {
   const log = opts.log ?? ((s: string) => console.log(s));
   const chosen = opts.limit !== undefined ? tasks.slice(0, opts.limit) : tasks;
   if (chosen.length > COST_GUARD_TASKS && !opts.yesCost) {
@@ -197,15 +232,21 @@ export async function runBacktest(tasks: BacktestTask[], opts: BacktestOptions, 
   }
   const out: JudgedRun[] = [];
   let total = 0;
-  for (const [i, task] of chosen.entries()) {
-    try {
-      const r = await deps.runTask(task, { cacheDir: opts.cacheDir, outDir: opts.outDir, model: opts.model });
-      out.push(await deps.judge(task, r, { cacheDir: opts.cacheDir, outDir: opts.outDir }));
-      total += r.costUsd;
-      log(`[${i + 1}/${chosen.length}] ${task.id}: $${r.costUsd.toFixed(2)}${r.contaminated ? ' (contaminated)' : ''}; cost so far $${total.toFixed(2)}`);
-    } catch (e) {
-      log(`[${i + 1}/${chosen.length}] ${task.id}: failed: ${(e as Error).message}; cost so far $${total.toFixed(2)}`);
+  // One throwaway HOME for the whole invocation, removed at the end (and on signals).
+  const hermetic = await (deps.prepareHome ?? prepareHome)({ overlay: opts.overlay });
+  try {
+    for (const [i, task] of chosen.entries()) {
+      try {
+        const r = await deps.runTask(task, { cacheDir: opts.cacheDir, outDir: opts.outDir, model: opts.model, home: hermetic.home });
+        total += r.costUsd; // counted before judging, so a judge failure never hides spend
+        out.push(await deps.judge(task, r, { cacheDir: opts.cacheDir, outDir: opts.outDir }));
+        log(`[${i + 1}/${chosen.length}] ${task.id}: $${r.costUsd.toFixed(2)}${r.contaminated ? ' (contaminated)' : ''}${r.broken ? ' (broken)' : ''}; cost so far $${total.toFixed(2)}`);
+      } catch (e) {
+        log(`[${i + 1}/${chosen.length}] ${task.id}: failed: ${(e as Error).message}; cost so far $${total.toFixed(2)}`);
+      }
     }
+  } finally {
+    hermetic.cleanup();
   }
   if (out.length > 0) log(`average cost per task: $${(total / out.length).toFixed(2)} over ${out.length} task(s)`);
   return out;
