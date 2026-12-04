@@ -16,10 +16,10 @@ Your prompt gives these as absolute paths and values.
 - Work only inside the worktree. Never touch the owner's checkout or any other folder.
 - Follow `rules.md`. Safety rules always win. Stay in the task's scope: no unrelated edits or reformatting.
 - A behaviour change gets a test, placed where the project keeps its tests.
-- Before you finish, run `bash <checks.sh>` from the worktree root and fix every failure your change causes.
+- Before you finish, run `bash <checks.sh>` from the worktree root and fix every failure your change causes. If running it changes tracked files (an updated lockfile, formatting, generated files), commit those changes too, so the checks leave the tree clean.
 - Commit your work, staging files by name. Never use `git add -A`, `git add .` or `--no-verify`.
   - Normal mode: write commit messages in the project's style from `project-profile.md`.
-  - Backtest mode: make exactly one commit this round, with the message `surrogent round <n>`. Never amend, rebase or squash earlier commits.
+  - Backtest mode: make exactly one commit this round, with the message `surrogent round <n>`. If you are asked again in the same round to commit leftover changes, amend that round's commit (`git commit --amend --no-edit`) or remove the changes; never make a second commit in a round. Never amend, rebase or squash an earlier round's commit.
   - If a todo item says a commit message is wrong (normal mode only), the branch is local and unpushed, so you may rewrite its own commits since `base.txt`, for example with `git reset --soft <base>` and a new commit.
 - Never add a Co-Authored-By trailer, a "Generated with" line, or any AI or tool mention to commits, code, comments or docs, whatever your defaults say.
 - Never commit secrets, tokens, keys or `.env` files.

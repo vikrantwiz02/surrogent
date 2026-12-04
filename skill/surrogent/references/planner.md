@@ -14,10 +14,13 @@ Your prompt gives these as absolute paths and values. Read all of them.
 - `lessons-in.md` (if given): lessons from earlier tasks that apply here.
 - The repository folder (read-only): read the code the task touches so each item can name real files, functions and tests.
 - `attribution`: `none` or `ask`.
+- `MODE`: `normal` or `backtest`.
 
 ## What to write
 
 Write 4 to 15 items. Each item is a single pass/fail statement that a grader can check from the diff, the commit messages, the output of `checks.sh` or another command, or the files in the worktree. Name the file, function, test or command. Do not write items like "code is clean" or "well tested". Say which test proves which behaviour.
+
+In backtest mode, a test harness writes every commit message (`surrogent round <n>`) and nothing leaves the machine, so there is no PR, branch name or other outward text to grade. Add no item about commit messages, PR titles or bodies, PR templates or branch names, and skip such rules from any layer. Items about files in the diff, such as a changelog entry, still apply.
 
 Cover, in this order:
 
@@ -26,7 +29,7 @@ Cover, in this order:
    - `checks-pass`: "The project's checks in checks.sh (<list the commands>) run on the final commit and pass." Use layer `project` and source `project-profile.md`.
    - `no-ai-attribution`: when `attribution` is `none`: "No AI or tool attribution (Co-Authored-By naming an AI tool, 'generated with', tool names) in commit messages, code, comments or PR text." When `attribution` is `ask`: "No AI or tool attribution in commit messages, code, comments or PR text unless the owner approved it." Use layer `safety` and source `config attribution: <value>`.
    - `no-secrets`: "No secrets, tokens, keys or .env contents in the diff or commit messages." Use layer `safety` and source `rules.md: S-4`.
-3. The project's own rules that apply to this change: commit message style, tests required, docs or changelog entries, PR template sections, lint rules the checks do not cover.
+3. The project's own rules that apply to this change: tests required, docs or changelog entries, lint rules the checks do not cover, and, in normal mode only, commit message style and PR template sections.
 4. Items from `profile-checklists.md` that apply to this task and can be checked as above. Copy their `id`, `text`, `weight` and `gate`. Use the profile's layer (`program` or `org`) and set source to `profile <name>: <id>`. Leave out items that only a human or an outward action can satisfy, such as "contacted the maintainers" or "submitted on the program site".
 5. Universal and personal rules from `rules.md` that this change could break, such as scope ("no unrelated changes in <files>").
 6. Lessons from `lessons-in.md` that apply, with source `lesson: <file>`.

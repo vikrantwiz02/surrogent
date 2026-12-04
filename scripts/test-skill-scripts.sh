@@ -57,6 +57,49 @@ set +e; out=$("$scripts/run-checks.sh" "$repo" sh -c 'i=0; while [ $i -lt 500 ];
 set +e; out=$("$scripts/run-checks.sh" "$repo" 2>&1); code=$?; set -e
 [ "$code" -eq 2 ] && ok "run-checks: usage error exits 2" || bad "run-checks usage (exit $code): $out"
 
+# run-checks reports tracked files the command changed, and restores nothing itself.
+set +e; out=$("$scripts/run-checks.sh" "$repo" sh -c 'echo changed >> committed.txt'); code=$?; set -e
+[ "$code" -eq 0 ] && [ "$(field "$out" 'j.changedTracked.join()')" = committed.txt ] \
+  && ok "run-checks: lists tracked files the command changed" || bad "run-checks changedTracked (exit $code): $out"
+git -C "$repo" checkout -q -- committed.txt
+set +e; out=$("$scripts/run-checks.sh" "$repo" true); set -e
+[ "$(field "$out" 'j.changedTracked.length')" = 0 ] && ok "run-checks: no changed files when nothing changed" \
+  || bad "run-checks changedTracked empty: $out"
+
+# run-checks refuses a script with outward steps, before running any of it.
+# The refused line comes after "exit 0", so even an unrefused script never runs it.
+refused() { # refused <name> <script body>
+  printf '#!/usr/bin/env bash\ntouch ran.marker\nexit 0\n%s\n' "$2" > "$tmp/checks.sh"
+  set +e; out=$("$scripts/run-checks.sh" "$repo" bash "$tmp/checks.sh" 2>/dev/null); code=$?; set -e
+  if [ "$code" -eq 1 ] && [ "$(field "$out" j.ok)" = false ] && [ "$(field "$out" 'j.logTail.includes("refused")')" = true ] \
+    && [ ! -e "$repo/ran.marker" ]; then ok "run-checks refuses: $1"; else bad "run-checks should refuse $1 (exit $code): $out"; fi
+  rm -f "$repo/ran.marker"
+}
+allowed() { # allowed <name> <script body>
+  printf '#!/usr/bin/env bash\n%s\n' "$2" > "$tmp/checks.sh"
+  set +e; out=$("$scripts/run-checks.sh" "$repo" bash "$tmp/checks.sh" 2>/dev/null); code=$?; set -e
+  [ "$code" -eq 0 ] && ok "run-checks allows: $1" || bad "run-checks should allow $1 (exit $code): $out"
+}
+refused "npm publish" 'npm publish --access public'
+refused "pnpm publish" 'pnpm -r publish'
+refused "twine upload" 'twine upload dist/*'
+refused "cargo publish" 'cargo publish'
+refused "git push" 'git push origin HEAD'
+refused "docker push" 'docker push example/image'
+refused "deploy step" 'npm run deploy'
+refused "release step" 'npx semantic-release'
+refused "coverage upload" 'bash <(curl -s https://codecov.io/bash)'
+refused "gh" 'gh pr list'
+refused "curl POST" 'curl -X POST https://example.com/hook'
+refused "curl data" 'curl -d x=1 https://example.com/hook'
+refused "wget post" 'wget --post-data x=1 https://example.com/hook'
+refused "upload command" 'some-tool upload results.xml'
+allowed "build, lint and test" 'echo npm ci; echo npm run lint; echo npm test'
+allowed "cargo --release" 'echo cargo build --release'
+allowed "comment lines" '# deploy and publish happen in CI, not here
+true'
+allowed "plain curl download" 'echo curl -fsSL https://example.com/tool.tar.gz'
+
 # --- verify-clean.sh ---
 set +e; out=$("$scripts/verify-clean.sh" "$repo" work test -f work.txt); code=$?; set -e
 [ "$code" -eq 0 ] && [ "$(field "$out" j.ok)" = true ] && [ "$(field "$out" j.exitCode)" = 0 ] \
@@ -78,6 +121,11 @@ set +e; out=$(cd "$tmp" && "$scripts/verify-clean.sh" repo work sh -c 'printf "%
 cloned=$(field "$out" 'j.logTail.trim()')
 [ "$code" -eq 0 ] && [ "$cloned" != "$repo" ] && [ ! -e "$cloned" ] \
   && ok "verify-clean: relative repo path, ran in a temp clone that is gone" || bad "verify-clean temp clone (exit $code): $out"
+
+printf '#!/usr/bin/env bash\ntouch ran.marker\nexit 0\nnpm publish\n' > "$tmp/checks.sh"
+set +e; out=$("$scripts/verify-clean.sh" "$repo" work bash "$tmp/checks.sh" 2>/dev/null); code=$?; set -e
+[ "$code" -eq 1 ] && [ "$(field "$out" 'j.logTail.includes("refused")')" = true ] \
+  && ok "verify-clean: refuses a checks script with outward steps" || bad "verify-clean refusal (exit $code): $out"
 
 set +e; out=$("$scripts/verify-clean.sh" "$repo" 2>&1); code=$?; set -e
 [ "$code" -eq 2 ] && ok "verify-clean: usage error exits 2" || bad "verify-clean usage (exit $code): $out"
