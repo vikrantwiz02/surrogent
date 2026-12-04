@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+# ok and bad always return 0, so "A && ok || bad" is a safe if-then-else here;
+# single-quoted sh -c bodies are meant to expand in the child shell.
+# shellcheck disable=SC2015,SC2016
+# Tests the skill's helper scripts (skill/surrogent/scripts) against throwaway repos:
+#   run-checks.sh, verify-clean.sh and record-round.sh.
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd -P)
+public=$(cd "$here/.." && pwd -P)
+scripts="$public/skill/surrogent/scripts"
+cli="$public/packages/brain/dist/cli.js"
+[ -f "$cli" ] || { echo "build the brain first: pnpm -r build" >&2; exit 2; }
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+tmp=$(cd "$tmp" && pwd -P)
+pass=0; failn=0
+ok() { echo "ok - $1"; pass=$((pass+1)); }
+bad() { echo "FAIL - $1"; failn=$((failn+1)); }
+
+# field <json> <expr>: evaluates a JS expression on the parsed JSON (as j).
+# The expressions are literals written in this file, never outside input.
+field() { node -e 'const j=JSON.parse(process.argv[1]); process.stdout.write(String(new Function("j", "return (" + process.argv[2] + ")")(j)))' "$1" "$2"; }
+
+# Temp dirs made by the scripts go here, so cleanup can be checked.
+scratch="$tmp/scratch"; mkdir -p "$scratch"
+export TMPDIR="$scratch"
+
+# A repo with a committed file on branch "work" and an uncommitted one.
+repo="$tmp/repo"
+git init -q "$repo"
+git -C "$repo" config user.email t@example.com; git -C "$repo" config user.name t
+echo base > "$repo/committed.txt"
+git -C "$repo" add committed.txt; git -C "$repo" commit -qm base
+basebr=$(git -C "$repo" symbolic-ref --short HEAD)
+git -C "$repo" checkout -qb work
+echo work > "$repo/work.txt"
+git -C "$repo" add work.txt; git -C "$repo" commit -qm work
+echo local > "$repo/uncommitted.txt"
+
+# --- run-checks.sh ---
+set +e; out=$("$scripts/run-checks.sh" "$repo" test -f uncommitted.txt); code=$?; set -e
+[ "$code" -eq 0 ] && [ "$(field "$out" j.ok)" = true ] && [ "$(field "$out" j.exitCode)" = 0 ] \
+  && ok "run-checks: passing command in place" || bad "run-checks pass (exit $code): $out"
+
+set +e; out=$("$scripts/run-checks.sh" "$repo" sh -c 'echo "quote\" back\\ tab	end"; echo second line; exit 3'); code=$?; set -e
+if [ "$code" -eq 1 ] && [ "$(field "$out" j.ok)" = false ] && [ "$(field "$out" j.exitCode)" = 3 ] \
+  && [ "$(field "$out" 'j.logTail.includes("quote\" back\\ tab\tend\nsecond line")')" = true ]; then
+  ok "run-checks: failing command, exit code and escaped log tail"
+else bad "run-checks fail (exit $code): $out"; fi
+
+set +e; out=$("$scripts/run-checks.sh" "$repo" sh -c 'i=0; while [ $i -lt 500 ]; do echo "line $i"; i=$((i+1)); done'); set -e
+[ "$(field "$out" 'j.logTail.includes("line 499") && !j.logTail.includes("line 1\n")')" = true ] \
+  && ok "run-checks: keeps only the tail of a long log" || bad "run-checks tail: $(field "$out" 'j.logTail.length')"
+
+set +e; out=$("$scripts/run-checks.sh" "$repo" 2>&1); code=$?; set -e
+[ "$code" -eq 2 ] && ok "run-checks: usage error exits 2" || bad "run-checks usage (exit $code): $out"
+
+# --- verify-clean.sh ---
+set +e; out=$("$scripts/verify-clean.sh" "$repo" work test -f work.txt); code=$?; set -e
+[ "$code" -eq 0 ] && [ "$(field "$out" j.ok)" = true ] && [ "$(field "$out" j.exitCode)" = 0 ] \
+  && ok "verify-clean: passing command on the committed branch" || bad "verify-clean pass (exit $code): $out"
+
+set +e; out=$("$scripts/verify-clean.sh" "$repo" work test -f uncommitted.txt); code=$?; set -e
+[ "$code" -eq 1 ] && [ "$(field "$out" j.ok)" = false ] && [ "$(field "$out" j.exitCode)" = 1 ] \
+  && ok "verify-clean: uncommitted file is absent, so the command fails" || bad "verify-clean fail (exit $code): $out"
+
+set +e; out=$("$scripts/verify-clean.sh" "$repo" "$basebr" test -f work.txt); code=$?; set -e
+[ "$code" -eq 1 ] && [ "$(field "$out" j.ok)" = false ] \
+  && ok "verify-clean: another branch's state is used" || bad "verify-clean branch (exit $code): $out"
+
+set +e; out=$("$scripts/verify-clean.sh" "$repo" no-such-branch true); code=$?; set -e
+[ "$code" -eq 1 ] && [ "$(field "$out" j.ok)" = false ] && [ "$(field "$out" 'j.logTail.length > 0')" = true ] \
+  && ok "verify-clean: missing branch reports a failed clone" || bad "verify-clean missing branch (exit $code): $out"
+
+set +e; out=$(cd "$tmp" && "$scripts/verify-clean.sh" repo work sh -c 'printf "%s\n" "$PWD"'); code=$?; set -e
+cloned=$(field "$out" 'j.logTail.trim()')
+[ "$code" -eq 0 ] && [ "$cloned" != "$repo" ] && [ ! -e "$cloned" ] \
+  && ok "verify-clean: relative repo path, ran in a temp clone that is gone" || bad "verify-clean temp clone (exit $code): $out"
+
+set +e; out=$("$scripts/verify-clean.sh" "$repo" 2>&1); code=$?; set -e
+[ "$code" -eq 2 ] && ok "verify-clean: usage error exits 2" || bad "verify-clean usage (exit $code): $out"
+
+left=$(find "$scratch" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')
+[ "$left" -eq 0 ] && ok "verify-clean and run-checks leave no temp files" || bad "temp files left: $(ls "$scratch")"
+
+# --- record-round.sh ---
+export SURROGENT_CONFIG="$public/config/config.yaml"   # maxRounds 5, plateauRounds 2
+brain="$tmp/brain"
+printf '#!/bin/sh\nexec node %q "$@"\n' "$cli" > "$brain"; chmod +x "$brain"
+export SURROGENT_BRAIN="$brain"
+run="$tmp/run"
+score() { mkdir -p "$run/rounds/$1"; printf '{"score":%s,"gatesPassed":%s,"failed":[],"missing":[]}\n' "$2" "$3" > "$run/rounds/$1/round-score.json"; }
+decision() { field "$(cat "$run/history.json")" "j[j.length-1].decision.action + '/' + j[j.length-1].decision.reason"; }
+
+score 1 4 false
+set +e; out=$("$scripts/record-round.sh" "$run" 1); code=$?; set -e
+[ "$code" -eq 1 ] && [ "$(decision)" = "continue/first-round" ] && [ "$(field "$(cat "$run/rounds/1/next.json")" j.action)" = continue ] \
+  && ok "record-round: first round continues" || bad "record-round round 1 (exit $code): $out"
+
+set +e; "$scripts/record-round.sh" "$run" 1 >/dev/null; set -e
+[ "$(field "$(cat "$run/history.json")" j.length)" = 1 ] && ok "record-round: re-recording a round replaces it" \
+  || bad "record-round duplicate: $(cat "$run/history.json")"
+
+score 2 10 true
+set +e; out=$("$scripts/record-round.sh" "$run" 2); code=$?; set -e
+[ "$code" -eq 0 ] && [ "$(decision)" = "finish/ten" ] && [ "$(field "$(cat "$run/history.json")" 'j.map(r=>r.round).join()')" = "1,2" ] \
+  && ok "record-round: history ends with finish" || bad "record-round finish (exit $code): $out"
+
+rm -rf "$run"; score 1 6 false; score 2 5 false; score 3 6 false
+"$scripts/record-round.sh" "$run" 1 >/dev/null || true
+"$scripts/record-round.sh" "$run" 2 >/dev/null || true
+set +e; "$scripts/record-round.sh" "$run" 3 >/dev/null; code=$?; set -e
+[ "$code" -eq 1 ] && [ "$(decision)" = "stop/plateau" ] && ok "record-round: plateau stops" || bad "record-round plateau: $(decision)"
+
+set +e; out=$("$scripts/record-round.sh" "$run" 9 2>&1); code=$?; set -e
+[ "$code" -eq 2 ] && ok "record-round: missing round-score exits 2" || bad "record-round missing (exit $code): $out"
+
+echo "$pass passed, $failn failed"
+[ "$failn" -eq 0 ]

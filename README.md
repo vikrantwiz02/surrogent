@@ -16,11 +16,29 @@ cd surrogent
 ./install.sh
 ```
 
+It needs node 20 or later, pnpm and Claude Code (`claude`). It builds the brain command-line tool, links the skill to `~/.claude/skills/surrogent`, and links `~/.surrogent/public`, `~/.surrogent/config.yaml` and `~/.surrogent/lessons`. Running it again is safe. Anything real already in the way is moved to `<name>.bak-<timestamp>`, never deleted.
+
 If you keep a private overlay (see below), link it too:
 
 ```
 ./install.sh --overlay /path/to/your-overlay
 ```
+
+The overlay needs a `config.yaml` (copy `config/config.yaml` and add `~/.surrogent/personal/profiles` to `profileDirs`) and may have `profiles/` and `lessons/`. Its config and lessons are used instead of the public ones. Once linked, running `./install.sh` again without `--overlay` keeps it.
+
+Then, in Claude Code inside a repository, run `/surrogent <your task>`. Each run keeps its files in `~/.surrogent/runs/`.
+
+## Restore on a new laptop
+
+With a private overlay: clone your overlay repository and run its `install.sh`. An overlay's `install.sh` clones or updates this public repository, then runs `./install.sh --overlay <overlay>` from it:
+
+```
+git clone <your-overlay-repo-url> surrogent-overlay
+cd surrogent-overlay
+./install.sh
+```
+
+Without an overlay, clone this repository and run `./install.sh` as above.
 
 ## How profiles, layers and overlays work
 
