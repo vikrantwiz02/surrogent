@@ -56,14 +56,23 @@
 #    - macOS: sandbox-exec with a profile that allows everything else. The home,
 #      resolved targets, ancestors and agent socket are passed with -D, never spliced
 #      into the profile text. The profile also denies:
-#        * renaming or replacing any folder above a protected path, up to and
-#          including the home (file-write-unlink and file-write-create on each
-#          ancestor), so "mv ~/.docker ~/.d2" cannot move a credential out from
-#          under its deny. Other files and folders can still be created and renamed;
-#        * connecting to unix sockets under ~/Library/Group Containers and
-#          ~/Library/Containers (1Password, Secretive and other app agents; this
-#          includes Docker Desktop's socket, which would let a check mount the home),
-#          ~/.1password and ~/.gnupg (gpg-agent);
+#        * renaming or replacing any folder above a protected path or a socket
+#          folder, up to and including the home (file-write-unlink and
+#          file-write-create on each existing ancestor), so "mv ~/.docker ~/.d2"
+#          cannot move a credential out from under its deny. A missing ancestor gets
+#          only the file-write-unlink deny: ~/.cargo or ~/.config can still be
+#          created, but once created they cannot be moved away either. Other files
+#          and folders can still be created and renamed;
+#        * in the socket folders: connecting to unix sockets, and creating, removing,
+#          renaming or hard-linking anything (file-write-create, file-write-unlink,
+#          file-link), so a socket cannot be moved or linked out of the folder and
+#          then connected to. The socket folders are ~/Library/Group Containers and
+#          ~/Library/Containers (1Password, Secretive and other app agents),
+#          ~/.1password, ~/.gnupg (gpg-agent), and the Docker-type daemons
+#          ~/.docker/run, ~/.colima, ~/.orbstack and ~/.rd, plus /var/run/docker.sock.
+#          A container daemon would let a check mount the home and read everything,
+#          so checks cannot use Docker. Other daemon sockets (for example a Podman
+#          machine socket under TMPDIR) are not covered;
 #        * connecting to SSH agents: the parent's $SSH_AUTH_SOCK (and its resolved
 #          target) and the per-user launchd socket folders /private/tmp/com.apple.launchd.*;
 #        * process inspection of anything but the command itself and its direct
@@ -78,7 +87,10 @@
 #      mediates that sysctl. Removing credentials from the checks' own environment
 #      (layer 2) does not help, because the parent still holds them. So this script
 #      warns on stderr (variable names only, never values) when its own inherited
-#      environment holds credential variables, and SURROGENT_REQUIRE_CLEAN_PARENT_ENV=1
+#      environment holds credential variables (every exported name that the
+#      credential scrub removes, plus any name containing API_KEY, TOKEN, SECRET,
+#      PASSWORD or CREDENTIAL or ending in _KEY; paths such as SSH_AUTH_SOCK are not
+#      counted), and SURROGENT_REQUIRE_CLEAN_PARENT_ENV=1
 #      turns that warning into a refusal (ok false, exitCode 126). The fix is to keep
 #      keys out of the environment: see the README, "Keep your API key out of the
 #      environment". Do not put secrets in command-line arguments either.
@@ -114,7 +126,21 @@ dir=$1; shift
 
 log=$(mktemp)
 fakehome=""
-trap 'rm -f "$log" "$log.tail"; [ -n "$fakehome" ] && rm -rf "$fakehome"' EXIT
+# The command runs in its own process group (see the end of this script). killgroup
+# stops that whole group, background processes a check left behind included: TERM,
+# then KILL for anything still there. It runs when the command ends, on exit and on
+# INT/TERM. A process that starts its own session (setsid) leaves the group and is
+# not reached.
+pgid=""
+killgroup() {
+  [ -n "$pgid" ] || return 0
+  local g=$pgid; pgid=""
+  kill -TERM -- "-$g" 2>/dev/null || return 0
+  sleep 0.2
+  kill -KILL -- "-$g" 2>/dev/null
+  return 0
+}
+trap 'killgroup; rm -f "$log" "$log.tail"; [ -n "$fakehome" ] && rm -rf "$fakehome"' EXIT
 trap 'exit 130' INT TERM
 
 # emit <exit code> <changed files, one per line>: prints the JSON line from $log.
@@ -272,19 +298,29 @@ if [ -n "$sandbox_home" ]; then
     fi
   done
 fi
+# Socket folders, relative to the real home: agent and container-daemon sockets live
+# here. The sandbox denies connecting to anything under them and creating, removing,
+# renaming or hard-linking anything in them (see layer 3 above).
+sock_dirs=("Library/Group Containers" "Library/Containers" .1password .gnupg .docker/run .colima .orbstack .rd)
 # Ancestors: renaming a folder above a protected path would move the credential out
-# from under its deny (mv ~/.docker ~/.d2). Every folder between the home and each
-# registry entry, the home itself, and every folder above a resolved target (up to,
-# not including, /) gets a rename and replace deny. Only paths, never profile text.
-ancestors=()
+# from under its deny (mv ~/.docker ~/.d2). Every existing folder between the home and
+# each registry entry or socket folder, the home itself, and every folder above a
+# resolved target (up to, not including, /) gets a rename and replace deny. A folder
+# that does not exist yet gets only the rename (file-write-unlink) deny: a deny on
+# creating it would stop a toolchain making it (mkdir ~/.cargo with
+# SURROGENT_CHECKS_REAL_HOME=1), but once made it still cannot be moved away.
+# Only paths, never profile text.
+ancestors=()          # existing: no rename, no replace
+missing_ancestors=()  # not there yet: may be created, never renamed
 anc_seen=$'\n'
 add_ancestor() { # add_ancestor <folder>
   case "$anc_seen" in *$'\n'"$1"$'\n'*) return 0 ;; esac
-  anc_seen+="$1"$'\n'; ancestors+=("$1")
+  anc_seen+="$1"$'\n'
+  if [ -d "$1" ]; then ancestors+=("$1"); else missing_ancestors+=("$1"); fi
 }
 if [ -n "$sandbox_home" ]; then
   add_ancestor "$sandbox_home"
-  for entry in "${cred_paths[@]}"; do
+  for entry in "${cred_paths[@]}" "${sock_dirs[@]}"; do
     a=$(dirname "$sandbox_home/${entry%/}")
     while [ "${#a}" -gt "${#sandbox_home}" ]; do add_ancestor "$a"; a=$(dirname "$a"); done
   done
@@ -339,17 +375,32 @@ elif [ "$(uname -s)" = Darwin ]; then
       done
       profile+=')'
     fi
-    # Agent sockets: app containers (1Password, Secretive), ~/.1password, ~/.gnupg,
-    # the per-user launchd socket folders, and the parent's SSH agent socket.
+    if [ ${#missing_ancestors[@]} -gt 0 ]; then
+      profile+=$'\n(deny file-write-unlink'
+      i=0
+      for a in "${missing_ancestors[@]}"; do
+        params+=(-D "MANC_$i=$a"); profile+=$'\n  (literal (param "MANC_'$i'"))'; i=$((i + 1))
+      done
+      profile+=')'
+    fi
+    # Agent and daemon sockets: the socket folders (app agents, gpg, Docker-type
+    # daemons), the system Docker socket, the per-user launchd socket folders, and the
+    # parent's SSH agent socket.
     profile+=$'\n(deny network-outbound (regex #"^/private/tmp/com\\.apple\\.launchd\\.[^/]+/")'
-    for s in "Library/Group Containers" "Library/Containers" .1password .gnupg; do
-      profile+=$'\n  (subpath (string-append (param "REAL_HOME") "/'"$s"'"))'
+    profile+=$'\n  (literal "/private/var/run/docker.sock") (literal "/var/run/docker.sock")'
+    socks=""
+    for s in "${sock_dirs[@]}"; do
+      socks+=$'\n  (subpath (string-append (param "REAL_HOME") "/'"$s"'"))'
     done
+    profile+=$socks
     i=0
     for s in ${agent_socks[@]+"${agent_socks[@]}"}; do
       params+=(-D "AGENT_SOCK_$i=$s"); profile+=$'\n  (literal (param "AGENT_SOCK_'$i'"))'; i=$((i + 1))
     done
     profile+=')'
+    # Nothing in a socket folder can be created, removed, renamed or hard-linked, so a
+    # socket (or the folder holding it) cannot be moved or linked out and connected to.
+    profile+=$'\n(deny file-write-unlink file-write-create file-link'"$socks"')'
     # No inspecting other processes (pid info, paths, open files); own children are fine.
     profile+=$'\n(deny process-info*)\n(allow process-info* (target self))\n(allow process-info* (target children))'
     profile+=$'\n(deny mach-lookup (global-name "com.apple.SecurityServer"))'
@@ -421,12 +472,18 @@ fi
 # processes are visible (macOS always: KERN_PROCARGS2 returns the environment of any
 # same-user non-Apple binary, claude included; Linux without a pid namespace:
 # /proc/<pid>/environ), a check can read them there. Names only, never values.
+# Every exported name is checked with the scrub's own denied() test plus the usual key
+# shapes. Paths to sockets and helper programs are not secrets. ${!name:+x} tests
+# for a value without expanding it, so even "bash -x run-checks.sh" never traces one.
 parent_creds=()
-for name in ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN GH_TOKEN GITHUB_TOKEN \
-  GH_ENTERPRISE_TOKEN NPM_TOKEN NODE_AUTH_TOKEN AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN \
-  CARGO_REGISTRY_TOKEN TWINE_PASSWORD; do
-  [ -n "${!name:-}" ] && parent_creds+=("$name")
-done
+while IFS= read -r name; do
+  case "$name" in
+    SSH_AUTH_SOCK|GIT_ASKPASS|SSH_ASKPASS) continue ;;
+    *API_KEY*|*_KEY|*TOKEN*|*SECRET*|*PASSWORD*|*CREDENTIAL*) ;;
+    *) denied "$name" || continue ;;
+  esac
+  [ -n "${!name:+x}" ] && parent_creds+=("$name")
+done < <(compgen -e)
 if [ ${#parent_creds[@]} -gt 0 ] && [ "$procs_isolated" -eq 0 ]; then
   creds_msg="credential variables are set in the environment that started the checks: ${parent_creds[*]}. They are removed from the checks' own environment, but the parent processes (claude, your shell) still hold them, and on this system a check can read another process's environment. Keep keys out of the environment instead (README: \"Keep your API key out of the environment\"; macOS Keychain plus Claude Code's apiKeyHelper, gh auth login)."
   if [ "${SURROGENT_REQUIRE_CLEAN_PARENT_ENV:-}" = "1" ]; then
@@ -455,7 +512,7 @@ else
   if [ -n "$real_home" ] && [ -d "$real_home/.npm" ]; then envargs+=("NPM_CONFIG_CACHE=$real_home/.npm"); fi
 fi
 : > "$log.npmrc"
-trap 'rm -f "$log" "$log.tail" "$log.npmrc"; [ -n "$fakehome" ] && rm -rf "$fakehome"' EXIT
+trap 'killgroup; rm -f "$log" "$log.tail" "$log.npmrc"; [ -n "$fakehome" ] && rm -rf "$fakehome"' EXIT
 envargs+=(GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=credential.helper GIT_CONFIG_VALUE_0=
   "NPM_CONFIG_USERCONFIG=$log.npmrc")
 
@@ -465,8 +522,15 @@ tracked() { git -C "$dir" status --porcelain --untracked-files=no 2>/dev/null; }
 before=""
 [ "$is_git" -eq 1 ] && before=$(tracked)
 
-(cd "$dir" && exec env -i "${envargs[@]}" ${sandbox[@]+"${sandbox[@]}"} "$@") >"$log" 2>&1 </dev/null
+# set -m starts the background job in a process group of its own (its leader's pid),
+# so killgroup can stop everything the command started once it returns.
+set -m
+(cd "$dir" && exec env -i "${envargs[@]}" ${sandbox[@]+"${sandbox[@]}"} "$@") >"$log" 2>&1 </dev/null &
+pgid=$!
+set +m
+wait "$pgid"
 code=$?
+killgroup
 
 changed=""
 if [ "$is_git" -eq 1 ]; then

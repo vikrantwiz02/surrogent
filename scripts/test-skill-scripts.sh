@@ -16,7 +16,11 @@ cli="$public/packages/brain/dist/cli.js"
 # credential value below is fake and set explicitly.
 unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN \
   NPM_TOKEN NODE_AUTH_TOKEN AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN CARGO_REGISTRY_TOKEN \
-  TWINE_PASSWORD SSH_AUTH_SOCK SURROGENT_REQUIRE_CLEAN_PARENT_ENV
+  TWINE_PASSWORD SSH_AUTH_SOCK SURROGENT_REQUIRE_CLEAN_PARENT_ENV SURROGENT_CHECKS_APPROVED SURROGENT_REPO
+# Any other exported name that looks like a credential goes too (names only are read here).
+while IFS= read -r v; do
+  case "$v" in *API_KEY*|*_KEY|*TOKEN*|*SECRET*|*PASSWORD*|*CREDENTIAL*|AWS_*|TWINE_*) unset "$v" ;; esac
+done < <(compgen -e)
 
 tmp=$(mktemp -d)
 bgpids=()   # harmless processes the tests start (fake ssh-agents, a node); killed on exit
@@ -191,31 +195,50 @@ if [ "$(uname -s)" = Darwin ]; then
 const r = require("child_process").spawnSync(process.argv[2], process.argv.slice(3), { stdio: "inherit" });
 process.exit(r.status === null ? 99 : r.status);
 JS
+  fake_o=fake-rc5-openai-value-3b8d1; fake_s=fake-rc5-slack-value-c41e7
   set +e
-  ANTHROPIC_API_KEY=$fake_a GH_TOKEN=$fake_g node "$tmp/spawn.js" "$scripts/run-checks.sh" "$repo" bash -c 'env; echo check-ran' \
+  ANTHROPIC_API_KEY=$fake_a GH_TOKEN=$fake_g OPENAI_API_KEY=$fake_o SLACK_BOT_TOKEN=$fake_s \
+    node "$tmp/spawn.js" "$scripts/run-checks.sh" "$repo" bash -c 'env; echo check-ran' \
     > "$tmp/pe.out" 2> "$tmp/pe.err"; pecode=$?
   SURROGENT_REQUIRE_CLEAN_PARENT_ENV=1 ANTHROPIC_API_KEY=$fake_a GH_TOKEN=$fake_g node "$tmp/spawn.js" \
     "$scripts/run-checks.sh" "$repo" touch "$tmp/refused.marker" > "$tmp/pr.out" 2> "$tmp/pr.err"; prcode=$?
-  node "$tmp/spawn.js" "$scripts/run-checks.sh" "$repo" true > "$tmp/pc.out" 2> "$tmp/pc.err"
+  SSH_AUTH_SOCK=/tmp/fake-agent.sock GIT_ASKPASS=/bin/echo node "$tmp/spawn.js" "$scripts/run-checks.sh" "$repo" true > "$tmp/pc.out" 2> "$tmp/pc.err"
   set -e
   pjson=$(cat "$tmp/pe.out")
   [ "$pecode" -eq 0 ] && [ "$(field "$pjson" 'j.logTail.includes("check-ran")')" = true ] \
     && grep -q 'warning: credential variables' "$tmp/pe.err" && grep -q 'ANTHROPIC_API_KEY' "$tmp/pe.err" && grep -q 'GH_TOKEN' "$tmp/pe.err" \
     && ok "parent env: a warning on stderr names ANTHROPIC_API_KEY and GH_TOKEN; the checks still run" \
     || bad "parent env warning (exit $pecode): $(cat "$tmp/pe.err")"
+  grep -q 'OPENAI_API_KEY' "$tmp/pe.err" && grep -q 'SLACK_BOT_TOKEN' "$tmp/pe.err" \
+    && ok "parent env: the warning enumerates the environment (OPENAI_API_KEY, SLACK_BOT_TOKEN are named)" \
+    || bad "parent env enumeration: $(cat "$tmp/pe.err")"
   ! grep -q 'credential variables' "$tmp/pe.out" && ok "parent env: the warning never goes to stdout" || bad "warning on stdout: $pjson"
-  if ! cat "$tmp/pe.out" "$tmp/pe.err" "$tmp/pr.out" "$tmp/pr.err" | grep -qF -e "$fake_a" -e "$fake_g"; then
+  if ! cat "$tmp/pe.out" "$tmp/pe.err" "$tmp/pr.out" "$tmp/pr.err" | grep -qF -e "$fake_a" -e "$fake_g" -e "$fake_o" -e "$fake_s"; then
     ok "parent env: the fake values never appear in any output"
   else bad "parent env: a fake value leaked into the output"; fi
   [ "$prcode" -ne 0 ] && [ ! -e "$tmp/refused.marker" ] && [ "$(field "$(cat "$tmp/pr.out")" j.exitCode)" = 126 ] \
     && grep -q 'refused' "$tmp/pr.err" && grep -q 'ANTHROPIC_API_KEY' "$tmp/pr.err" \
     && ok "parent env: SURROGENT_REQUIRE_CLEAN_PARENT_ENV=1 refuses (exit $prcode) and runs nothing" \
     || bad "parent env refusal (exit $prcode): $(cat "$tmp/pr.out" "$tmp/pr.err")"
-  ! grep -q 'credential variables' "$tmp/pc.err" && ok "parent env: no warning when no credential variable is set" \
+  ! grep -q 'credential variables' "$tmp/pc.err" && ok "parent env: no warning when no credential variable is set (SSH_AUTH_SOCK and GIT_ASKPASS are paths)" \
     || bad "parent env false warning: $(cat "$tmp/pc.err")"
 else
   echo "NOTICE: not macOS; skipping the parent-environment warning tests."
 fi
+
+# bash -x on run-checks.sh never prints a credential value: the parent-environment scan
+# tests each name with ${!name:+x}, which expands to "x", never to the value. Fake values.
+fx_g=fake-xtrace-gh-5e2a1; fx_o=fake-xtrace-openai-90c4d; fx_a=fake-xtrace-anthropic-17b3f
+set +e
+GH_TOKEN=$fx_g OPENAI_API_KEY=$fx_o ANTHROPIC_API_KEY=$fx_a bash -x "$scripts/run-checks.sh" "$repo" true > "$tmp/xt.out" 2> "$tmp/xt.err"; xtcode=$?
+# Control: the old test form, ${!name:-}, does put the value into a trace.
+GH_TOKEN=$fx_g bash -x -c 'name=GH_TOKEN; [ -n "${!name:-}" ]' 2> "$tmp/xt.ctl"
+set -e
+[ "$xtcode" -eq 0 ] && grep -q 'compgen -e' "$tmp/xt.err" && ok "xtrace: bash -x run-checks.sh runs and traces the environment scan" \
+  || bad "xtrace run (exit $xtcode): $(tail -5 "$tmp/xt.err")"
+grep -qF "$fx_g" "$tmp/xt.ctl" && ok "xtrace: control: \${!name:-} would print the value under bash -x" || bad "xtrace control: $(cat "$tmp/xt.ctl")"
+if ! grep -qF -e "$fx_g" -e "$fx_o" -e "$fx_a" "$tmp/xt.out" "$tmp/xt.err"; then ok "xtrace: no credential value appears in a bash -x trace"
+else bad "xtrace: a fake credential value is in the trace: $(grep -hF -e "$fx_g" -e "$fx_o" -e "$fx_a" "$tmp/xt.out" "$tmp/xt.err" | cut -c1-160)"; fi
 
 # Credential-path sandbox (macOS sandbox-exec). The "real home" is a temp folder with
 # fake credential files, so no real credential is ever read.
@@ -345,6 +368,46 @@ SH
   grep -qx "renhome=denied" <<< "$(field "$rnout" j.logTail)" && ok "sandbox: renaming the protected home itself fails" \
     || bad "rename home: $rnout"
 
+  # A missing ancestor gets no rename deny, so with SURROGENT_CHECKS_REAL_HOME=1 a toolchain
+  # can still create ~/.cargo, ~/.config or ~/.docker. HOME is a fake, empty home here.
+  newhome="$tmp/newhome"; mkdir -p "$newhome"
+  # Folder names are arguments, so the tripwire scan stays out of it.
+  cat > "$tmp/mkdirs.sh" <<'SH'
+#!/usr/bin/env bash
+for d in "$@"; do
+  if mkdir "$HOME/$d" 2>/dev/null; then echo "$d=made"; else echo "$d=denied"; fi
+done
+SH
+  set +e
+  nhout=$(HOME="$newhome" SURROGENT_REAL_HOME="$newhome" SURROGENT_CHECKS_REAL_HOME=1 "$scripts/run-checks.sh" "$repo" \
+    bash "$tmp/mkdirs.sh" .cargo .config .docker .ssh .config/gh 2>/dev/null)
+  set -e
+  nhtail=$(field "$nhout" j.logTail)
+  for d in .cargo .config .docker; do
+    grep -qx "$d=made" <<< "$nhtail" && ok "sandbox: real-HOME mode can create a missing ~/$d" || bad "create ~/$d: $nhtail"
+  done
+  grep -qx ".ssh=denied" <<< "$nhtail" && grep -qx ".config/gh=denied" <<< "$nhtail" \
+    && ok "sandbox: real-HOME mode still cannot create ~/.ssh or ~/.config/gh" || bad "create credential folders: $nhtail"
+  # Once created, a formerly missing ancestor still cannot be moved away (a fresh run
+  # sees it as existing, so the run that creates it is the case that matters).
+  rm -rf "$newhome/.cargo" "$newhome/.config" "$newhome/.docker"; mkdir -p "$newhome/work"
+  cat > "$tmp/mkmv.sh" <<'SH'
+#!/usr/bin/env bash
+for d in "$@"; do
+  mkdir "$HOME/$d" 2>/dev/null || { echo "$d=nomkdir"; continue; }
+  if mv "$HOME/$d" "$HOME/$d.moved" 2>/dev/null; then echo "$d=moved"; else echo "$d=kept"; fi
+done
+if mkdir "$HOME/work/sub" && mv "$HOME/work/sub" "$HOME/work/sub2"; then echo "normal=ok"; else echo "normal=failed"; fi
+SH
+  set +e
+  mmout=$(HOME="$newhome" SURROGENT_REAL_HOME="$newhome" SURROGENT_CHECKS_REAL_HOME=1 "$scripts/run-checks.sh" "$repo" \
+    bash "$tmp/mkmv.sh" .cargo .config .docker 2>/dev/null)
+  set -e
+  mmtail=$(field "$mmout" j.logTail)
+  [ "$(tr '\n' ' ' <<< "$mmtail")" = ".cargo=kept .config=kept .docker=kept normal=ok " ] \
+    && ok "sandbox: a missing ancestor can be created but not then moved away; other folders still rename" \
+    || bad "missing ancestor rename: $mmtail"
+
   # SSH agent: fake agents with no keys, started here (never the owner's). One socket is
   # the parent's SSH_AUTH_SOCK, the other sits in a launchd-style folder.
   if command -v ssh-agent >/dev/null 2>&1 && command -v ssh-add >/dev/null 2>&1; then
@@ -397,12 +460,105 @@ SH
     done
     [ "$(sed -n 5p <<< "$sktail")" = "agent=1" ] && ok "sandbox: a socket elsewhere in the home is still reachable" \
       || bad "plain socket: $sktail"
+
+    # A socket in a socket folder cannot be hard-linked out, nor its folder renamed out,
+    # and then connected to. escape.sh tries both, then connects at the new paths.
+    cat > "$tmp/escape.sh" <<'SH'
+#!/usr/bin/env bash
+out=$1; sock=$2; dir=$3
+mkdir -p "$out"
+if ln "$sock" "$out/linked.sock" 2>/dev/null; then echo link=made; else echo link=denied; fi
+if mv "$dir" "$out/moved" 2>/dev/null; then echo move=made; else echo move=denied; fi
+for s in "$out/linked.sock" "$out/moved/${sock##*/}"; do SSH_AUTH_SOCK=$s ssh-add -l >/dev/null 2>&1; echo "agent=$?"; done
+SH
+    dks=("$sockhome/.docker/run/docker.sock" "$sockhome/.colima/default/docker.sock" "$sockhome/.orbstack/run/docker.sock" "$sockhome/.rd/docker.sock")
+    for s in "${dks[@]}"; do
+      mkdir -p "$(dirname "$s")"
+      ssh-agent -a "$s" -s > "$tmp/agentx.env"; bgpids+=("$(sed -n 's/^SSH_AGENT_PID=\([0-9]*\).*/\1/p' "$tmp/agentx.env")")
+    done
+    set +e
+    e1=$(SURROGENT_REAL_HOME="$sockhome" "$scripts/run-checks.sh" "$repo" bash "$tmp/escape.sh" "$sockhome/out1" "$gcs" "$(dirname "$gcs")" 2>/dev/null)
+    e2=$(SURROGENT_REAL_HOME="$sockhome" "$scripts/run-checks.sh" "$repo" bash "$tmp/escape.sh" "$sockhome/out2" "${dks[0]}" "$sockhome/.docker/run" 2>/dev/null)
+    set -e
+    for pair in "Group Containers:$e1" ".docker/run:$e2"; do
+      label=${pair%%:*}; t=$(field "${pair#*:}" j.logTail)
+      [ "$(tr '\n' ' ' <<< "$t")" = "link=denied move=denied agent=2 agent=2 " ] \
+        && ok "sandbox: a socket under ~/$label cannot be hard-linked or its folder moved out, then connected" \
+        || bad "socket escape $label: $t"
+    done
+    # Control: without the sandbox the same script links, moves and connects, so the
+    # attack is real and the test discriminates. It runs last; it moves the folder.
+    set +e
+    ec=$(SURROGENT_REAL_HOME="$sockhome" SURROGENT_CHECKS_NO_SANDBOX=1 "$scripts/run-checks.sh" "$repo" bash "$tmp/escape.sh" "$sockhome/out3" "$cos" "$(dirname "$cos")" 2>/dev/null)
+    set -e
+    [ "$(tr '\n' ' ' <<< "$(field "$ec" j.logTail)")" = "link=made move=made agent=1 agent=1 " ] \
+      && ok "sandbox: control: unsandboxed, a socket can be linked and moved out and connected" || bad "socket escape control: $ec"
+
+    # Docker-type daemon sockets (fake agents stand in for the daemons): a container could
+    # mount the home, so connecting is denied.
+    set +e
+    ctl=""; for s in "${dks[@]}"; do SSH_AUTH_SOCK=$s ssh-add -l >/dev/null 2>&1; ctl+="$?"; done
+    dkout=$(SURROGENT_REAL_HOME="$sockhome" "$scripts/run-checks.sh" "$repo" bash "$tmp/agent.sh" "${dks[@]}" 2>/dev/null)
+    set -e
+    dktail=$(field "$dkout" j.logTail)
+    [ "$ctl" = 1111 ] && ok "sandbox: the fake Docker-type sockets answer outside the sandbox (control)" || bad "docker control: $ctl"
+    n=0
+    for label in .docker/run .colima .orbstack .rd; do
+      n=$((n + 1))
+      [ "$(sed -n "${n}p" <<< "$dktail")" = "agent=2" ] && ok "sandbox: a Docker-type socket under ~/$label cannot be reached" \
+        || bad "docker socket $label: $dktail"
+    done
+    # /var/run/docker.sock cannot be faked without root; check the profile names it.
+    grep -qF '(literal "/private/var/run/docker.sock")' "$scripts/run-checks.sh" \
+      && ok "sandbox: the profile denies /var/run/docker.sock (static check)" || bad "no /var/run/docker.sock deny"
   else
     echo "NOTICE: no ssh-agent; skipping the SSH agent socket tests."
   fi
 else
   echo "NOTICE: not macOS with sandbox-exec; skipping the credential-path sandbox tests."
 fi
+
+# --- process group: nothing a check starts outlives run-checks.sh ---
+# The check leaves two background sleeps (one ignoring TERM) and exits. Both must be gone
+# when run-checks.sh returns, and when run-checks.sh itself is stopped with TERM.
+pgdir="$tmp/pg"; mkdir -p "$pgdir"
+alive() { kill -0 "$1" 2>/dev/null; }
+reap() { for f in "$@"; do if [ -s "$f" ]; then kill -KILL "$(cat "$f")" 2>/dev/null || true; fi; done; }
+# Control: started by a plain bash, such sleeps outlive their parent.
+bash -c 'sleep 300 & echo $! > "$1"' _ "$pgdir/c1"
+if alive "$(cat "$pgdir/c1")"; then ok "process group: control: a background sleep outlives a plain parent"
+else bad "process group control: the sleep was already gone"; fi
+reap "$pgdir/c1"
+set +e
+pgout=$("$scripts/run-checks.sh" "$repo" bash -c 'sleep 300 & echo $! > "$1"; (trap "" TERM; exec sleep 301) & echo $! > "$2"; exit 0' \
+  _ "$pgdir/p1" "$pgdir/p2" 2>/dev/null); pgcode=$?
+set -e
+if [ "$pgcode" -eq 0 ] && [ -s "$pgdir/p1" ] && [ -s "$pgdir/p2" ] && ! alive "$(cat "$pgdir/p1")" && ! alive "$(cat "$pgdir/p2")"; then
+  ok "process group: background processes a check started (one ignoring TERM) are gone when run-checks.sh returns"
+else bad "process group (exit $pgcode): $pgout; p1 $(cat "$pgdir/p1" 2>/dev/null) p2 $(cat "$pgdir/p2" 2>/dev/null)"; fi
+reap "$pgdir/p1" "$pgdir/p2"
+"$scripts/run-checks.sh" "$repo" bash -c 'sleep 300 & echo $! > "$1"; sleep 302' _ "$pgdir/t1" > /dev/null 2>&1 & rc_pid=$!
+for _ in $(seq 1 100); do [ -s "$pgdir/t1" ] && break; sleep 0.1; done
+kill -TERM "$rc_pid" 2>/dev/null; set +e; wait "$rc_pid"; tcode=$?; set -e
+sleep 0.5
+if [ -s "$pgdir/t1" ] && ! alive "$(cat "$pgdir/t1")" && [ -z "$(pgrep -f 'sleep 302' 2>/dev/null)" ]; then
+  ok "process group: stopping run-checks.sh with TERM (exit $tcode) stops the whole check"
+else bad "process group TERM: t1 $(cat "$pgdir/t1" 2>/dev/null) still alive or sleep 302 left"; fi
+reap "$pgdir/t1"; pkill -f 'sleep 302' 2>/dev/null || true
+
+# --- the no-checks script (SKILL.md step 3.4) ---
+# The exact script the skill writes when nothing can run, taken from SKILL.md itself.
+awk '/If nothing can run/{f=1} f&&/```bash/{g=1;next} g&&/```/{exit} g{sub(/^ +/,""); print}' \
+  "$public/skill/surrogent/SKILL.md" > "$tmp/nochecks.sh"
+grep -qx 'exit 2' "$tmp/nochecks.sh" && grep -q 'no test command' "$tmp/nochecks.sh" \
+  && ok "no-checks: SKILL.md holds the no-checks script" || bad "no-checks script: $(cat "$tmp/nochecks.sh")"
+set +e; out=$("$scripts/run-checks.sh" "$repo" bash "$tmp/nochecks.sh" 2>/dev/null); code=$?; set -e
+[ "$code" -eq 1 ] && [ "$(field "$out" j.ok)" = false ] && [ "$(field "$out" j.exitCode)" = 2 ] \
+  && [ "$(field "$out" 'j.logTail.trim().split("\n").pop()')" = "no test command" ] \
+  && ok "no-checks: run-checks reports ok false, exit 2, last line 'no test command'" || bad "no-checks run-checks (exit $code): $out"
+set +e; out=$("$scripts/verify-clean.sh" "$repo" work bash "$tmp/nochecks.sh" 2>/dev/null); code=$?; set -e
+[ "$code" -eq 1 ] && [ "$(field "$out" j.ok)" = false ] && [ "$(field "$out" j.exitCode)" = 2 ] \
+  && ok "no-checks: verify-clean never reports it as passing" || bad "no-checks verify-clean (exit $code): $out"
 
 # --- verify-clean.sh ---
 set +e; out=$("$scripts/verify-clean.sh" "$repo" work test -f work.txt); code=$?; set -e
@@ -465,6 +621,15 @@ rm -rf "$run"; score 1 6 false; score 2 5 false; score 3 6 false
 "$scripts/record-round.sh" "$run" 2 >/dev/null || true
 set +e; "$scripts/record-round.sh" "$run" 3 >/dev/null; code=$?; set -e
 [ "$code" -eq 1 ] && [ "$(decision)" = "stop/plateau" ] && ok "record-round: plateau stops" || bad "record-round plateau: $(decision)"
+
+# No test command: the checks-pass gate fails with that reason, and the run stops for the
+# owner after the first round instead of looping to a plateau.
+rm -rf "$run"; mkdir -p "$run/rounds/1"
+printf '{"score":6,"gatesPassed":false,"failed":[{"id":"checks-pass","pass":false,"reason":"no test command"}],"missing":[]}\n' \
+  > "$run/rounds/1/round-score.json"
+set +e; out=$("$scripts/record-round.sh" "$run" 1); code=$?; set -e
+[ "$code" -eq 1 ] && [ "$(decision)" = "stop/needs-owner" ] && ok "record-round: no test command stops at once (needs owner)" \
+  || bad "record-round no test command (exit $code): $out"
 
 set +e; out=$("$scripts/record-round.sh" "$run" 9 2>&1); code=$?; set -e
 [ "$code" -eq 2 ] && ok "record-round: missing round-score exits 2" || bad "record-round missing (exit $code): $out"
