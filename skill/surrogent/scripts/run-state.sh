@@ -35,8 +35,11 @@
 # the owner). lock exits 0 when it took the lock or already held it, 3 with "run is already
 # being worked on" when another live process holds it. A stale lock (its pid is not running
 # on this host, or it is another host's and older than 6 hours) is taken over with a note on
-# stderr and in <run-dir>/lock.log. unlock removes the lock only for its owner (exit 1 for
-# anyone else; exit 0 when there is no lock).
+# stderr and in <run-dir>/lock.log: one taker at a time (<run-dir>/.lock.takeover) renames
+# the stale lock to a private name and removes it only if it still holds the owner that was
+# judged stale (otherwise it is moved back), so two processes never both take it over.
+# unlock removes the lock only for its owner: the same pid, host and process start time
+# (exit 1 for anyone else; exit 0 when there is no lock).
 #
 # pick lists <runs-dir>/*/state.json with status running or waiting-limit whose "top" is the
 # given folder (compared by real path) or whose "repo" is the given owner/name, newest
@@ -44,10 +47,15 @@
 #
 # resume prints the next step: start (no step saved yet), checklist, worktree, "round <n>",
 # summary or lessons. When the next step is a round, that round is thrown away first, if it
-# was started: in <run-dir>/worktree only (it must be a real folder there and its own git
-# toplevel), safe-git.sh reset --hard <head> and clean -fd, and rounds/<n> is moved to
-# rounds/<n>.discarded-<timestamp>; the state then points at the last recorded round.
-# Recorded rounds are never redone. Take the lock before running it.
+# was started: in <run-dir>/worktree only, safe-git.sh reset --hard <head> and clean -fd, and
+# rounds/<n> is moved to rounds/<n>.discarded-<timestamp>; the state then points at the last
+# recorded round. Before any reset, with GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE and
+# GIT_COMMON_DIR unset, the worktree must be a real folder there, its own git toplevel, and a
+# linked worktree of its own: its git dir is <common git dir>/worktrees/<name>, not the common
+# git dir itself, and that folder's "gitdir" file points back to <run-dir>/worktree/.git; and
+# its current branch must be the one in <run-dir>/branch.txt. Otherwise (a worker could point
+# worktree/.git at the owner's repository) nothing is reset, the status is set to needs-owner
+# and it exits 2. Recorded rounds are never redone. Take the lock before running it.
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
@@ -135,7 +143,7 @@ owner_field() { sed -n "s/^$1=//p" "$lockdir/owner" 2>/dev/null | head -n 1; }
 lockdir="$run/.lock"
 
 do_lock() {
-  local pid host me o_pid o_host o_started o_pstart stale tries=0 now
+  local pid host me o_pid o_host o_started o_pstart stale tries=0 now seen priv
   pid=$(pid_arg "$@")
   host=$(hostname)
   me=$(pstart_of "$pid")
@@ -151,11 +159,12 @@ do_lock() {
       # Another taker is writing it, or one died between mkdir and writing: wait, then
       # treat an owner-less lock older than a minute as stale.
       if [ -n "$(find "$lockdir" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then
-        o_pid='?'; o_host='?'; o_started='?'
+        o_pid='?'; o_host='?'; o_started='?'; seen=
       else
         sleep 0.1; continue
       fi
     else
+      seen=$(cat "$lockdir/owner" 2>/dev/null) || continue
       o_pid=$(owner_field pid); o_host=$(owner_field host); o_started=$(owner_field started); o_pstart=$(owner_field pstart)
       if [ "$o_pid" = "$pid" ] && [ "$o_host" = "$host" ] && [ "$o_pstart" = "$me" ]; then return 0; fi
       stale=0
@@ -170,11 +179,26 @@ do_lock() {
         exit 3
       fi
     fi
+    # One taker at a time (the .lock.takeover folder; one older than a minute is left over
+    # from a crash). Under it, the lock is renamed to a private name and removed only if it
+    # still holds the owner judged stale; if not, it is moved back.
+    if ! mkdir "$run/.lock.takeover" 2>/dev/null; then
+      [ -z "$(find "$run/.lock.takeover" -maxdepth 0 -mmin +1 2>/dev/null)" ] || rm -rf "$run/.lock.takeover"
+      sleep 0.1; continue
+    fi
+    priv="$run/.lock.stale.$$"
+    if [ "$(cat "$lockdir/owner" 2>/dev/null)" != "$seen" ] || ! mv "$lockdir" "$priv" 2>/dev/null; then
+      rmdir "$run/.lock.takeover"; continue
+    fi
+    if [ "$(cat "$priv/owner" 2>/dev/null)" != "$seen" ] || { [ -z "$seen" ] && [ -z "$(find "$priv" -maxdepth 0 -mmin +1 2>/dev/null)" ]; }; then
+      [ -e "$lockdir" ] || mv "$priv" "$lockdir" 2>/dev/null || true
+      rm -rf "$priv"; rmdir "$run/.lock.takeover"; continue
+    fi
+    rm -rf "$priv"; rmdir "$run/.lock.takeover"
     local note
     note="taking over a stale lock on $run (pid $o_pid on $o_host, started $o_started) for pid $pid on $host"
     echo "run-state.sh: $note" >&2
     printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$note" >> "$run/lock.log"
-    rm -rf "$lockdir"
   done
   die "could not take the lock on $run"
 }
@@ -184,7 +208,7 @@ do_unlock() {
   pid=$(pid_arg "$@")
   host=$(hostname)
   [ -d "$lockdir" ] || return 0
-  if [ "$(owner_field pid)" = "$pid" ] && [ "$(owner_field host)" = "$host" ]; then
+  if [ "$(owner_field pid)" = "$pid" ] && [ "$(owner_field host)" = "$host" ] && [ "$(owner_field pstart)" = "$(pstart_of "$pid")" ]; then
     rm -rf "$lockdir"
     return 0
   fi
@@ -225,19 +249,38 @@ do_pick() {
 
 # --- resume ---
 get_or() { do_get "$1" 2>/dev/null || true; }
+# refuse <reason>: the worktree cannot be trusted; nothing is reset and the run needs its owner.
+refuse() {
+  do_set status=needs-owner "outcome=resume refused: $1" >/dev/null 2>&1 || true
+  die "$1; not resetting anything (status set to needs-owner)"
+}
+real_of() { (cd "$1" 2>/dev/null && pwd -P); }
 discard_round() {
-  local k=$1 head wt real_wt real_run gtop stamp dest
+  local k=$1 head wt real_wt real_run sg gtop gdir gcommon back back_dir want branch stamp dest
+  # Git must find the worktree's repository from the worktree itself.
+  unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE
   head=$(get_or head)
   [ -n "$head" ] || die "state.json has no head commit to reset round $k to"
-  wt="$run/worktree"
-  [ -d "$wt" ] && [ ! -L "$wt" ] || die "$wt is not the run's own worktree folder; not resetting anything"
-  real_wt=$(cd "$wt" && pwd -P); real_run=$(cd "$run" && pwd -P)
-  [ "$real_wt" = "$real_run/worktree" ] || die "$wt resolves to $real_wt, outside the run; not resetting anything"
-  gtop=$("$here/safe-git.sh" -C "$real_wt" rev-parse --show-toplevel 2>/dev/null) || die "$wt is not a git worktree"
-  [ "$(cd "$gtop" && pwd -P)" = "$real_wt" ] || die "git's toplevel for $wt is $gtop, not the worktree; not resetting anything"
-  "$here/safe-git.sh" -C "$real_wt" cat-file -e "$head^{commit}" 2>/dev/null || die "head $head is not a commit in $wt"
-  "$here/safe-git.sh" -C "$real_wt" reset -q --hard "$head" >&2
-  "$here/safe-git.sh" -C "$real_wt" clean -fdq >&2
+  wt="$run/worktree"; sg="$here/safe-git.sh"
+  [ -d "$wt" ] && [ ! -L "$wt" ] || refuse "$wt is not the run's own worktree folder"
+  real_wt=$(real_of "$wt"); real_run=$(real_of "$run")
+  [ "$real_wt" = "$real_run/worktree" ] || refuse "$wt resolves to $real_wt, outside the run"
+  gtop=$("$sg" -C "$real_wt" rev-parse --show-toplevel 2>/dev/null) || refuse "$wt is not a git worktree"
+  [ "$(real_of "$gtop")" = "$real_wt" ] || refuse "git's toplevel for $wt is $gtop, not the worktree"
+  gdir=$("$sg" -C "$real_wt" rev-parse --path-format=absolute --git-dir 2>/dev/null) || refuse "no git dir for $wt"
+  gcommon=$("$sg" -C "$real_wt" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || refuse "no common git dir for $wt"
+  gdir=$(real_of "$gdir"); gcommon=$(real_of "$gcommon")
+  [ -n "$gdir" ] && [ -n "$gcommon" ] && [ "$gdir" != "$gcommon" ] || refuse "$wt uses the git dir $gcommon directly, so it is not a linked worktree"
+  [ "$(dirname "$gdir")" = "$gcommon/worktrees" ] || refuse "$wt's git dir $gdir is not in $gcommon/worktrees"
+  back=$(head -n 1 "$gdir/gitdir" 2>/dev/null) || back=
+  back_dir=$(real_of "$(dirname "${back:-/nonexistent/x}")")
+  [ -n "$back" ] && [ "$back_dir/$(basename "$back")" = "$real_wt/.git" ] || refuse "$gdir/gitdir points to ${back:-nothing}, not $real_wt/.git"
+  want=$(head -n 1 "$run/branch.txt" 2>/dev/null) || want=
+  branch=$("$sg" -C "$real_wt" branch --show-current 2>/dev/null) || branch=
+  [ -n "$want" ] && [ "$branch" = "$want" ] || refuse "$wt is on branch ${branch:-none}, not ${want:-the one in branch.txt (missing)}"
+  "$sg" -C "$real_wt" cat-file -e "$head^{commit}" 2>/dev/null || die "head $head is not a commit in $wt"
+  "$sg" -C "$real_wt" reset -q --hard "$head" >&2
+  "$sg" -C "$real_wt" clean -fdq >&2
   if [ -e "$run/rounds/$k" ]; then
     stamp=$(date +%Y%m%d-%H%M%S); dest="$run/rounds/$k.discarded-$stamp"
     [ ! -e "$dest" ] || dest="$dest-$$"
