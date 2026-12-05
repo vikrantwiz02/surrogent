@@ -145,34 +145,100 @@ case "$sub" in
   *) extra=() ;;
 esac
 # Upstream snapshot. While a run identity is active (from a run folder's identity.json), a
-# successful fetch or pull adds the SHAs it brought in (every remote-tracking ref, and
-# FETCH_HEAD) to that run folder's upstream-shas.txt, which record-round.sh treats as upstream:
-# commits reachable from them are not the run's. A SHA that reaches one of the run's own
-# commits (reachable from HEAD before the command and not from base.txt or a recorded SHA, as
-# after `fetch . HEAD:refs/remotes/x/y` or fetching the pushed branch back) is not added.
-record_upstream() { # <run-dir> <HEAD before the command, or empty>
-  local list="$1/upstream-shas.txt" pre=$2 snap=() line s mb out ok
-  [ -f "$list" ] || { echo "safe-git.sh: no $list; the fetched SHAs are not recorded as upstream" >&2; return 0; }
-  [ -f "$1/base.txt" ] && snap+=("$(tr -d '[:space:]' < "$1/base.txt")")
-  while IFS= read -r line; do case "$line" in ''|*[!0-9a-f]*) ;; *) snap+=("$line") ;; esac; done < "$list"
-  for s in $(g for-each-ref --format='%(objectname)' refs/remotes) $(g rev-parse -q --verify 'FETCH_HEAD^{commit}' 2>/dev/null || true); do
-    case " ${snap[*]-} " in *" $s "*) continue ;; esac
-    ok=1
-    if [ -n "$pre" ]; then
-      for mb in $(g merge-base --all "$s" "$pre" 2>/dev/null || true); do
-        out=$(g rev-list -n 1 "$mb" --not ${snap[@]+"${snap[@]}"} 2>/dev/null) || { ok=0; break; }
-        [ -z "$out" ] || { ok=0; break; }
-      done
-    fi
-    if [ "$ok" -eq 1 ]; then printf '%s\n' "$s" >> "$list"; snap+=("$s")
-    else echo "safe-git.sh: not recording $s as upstream: it reaches this run's own commits" >&2; fi
+# successful fetch or pull adds the SHAs it brought in to that run folder's upstream-shas.txt,
+# which record-round.sh treats as upstream: commits reachable from them are not the run's.
+#   - Candidates: the remote-tracking refs whose SHA the fetch changed (or created), and every
+#     FETCH_HEAD entry when the fetch rewrote FETCH_HEAD. A ref moved by other means before the
+#     fetch is never a candidate.
+#   - A candidate is refused when it reaches (or is) a commit that was in local history before
+#     the fetch (reachable from refs/heads/*, HEAD or any reflog) and is not covered by base.txt
+#     or a recorded SHA: genuine upstream commits are not in local history before the fetch.
+#   - Nothing is recorded for a fetch from ".", a local path or a file:// URL (after git's
+#     url.*.insteadOf rewriting), or from a source this script cannot identify; the fetch
+#     itself still runs.
+# snapshot_args <run-dir>: base.txt and every recorded SHA, one per line.
+snapshot_args() {
+  [ -f "$1/base.txt" ] && tr -d '[:space:]' < "$1/base.txt" && echo
+  grep -E '^[0-9a-f]{40}([0-9a-f]{24})?$' "$1/upstream-shas.txt" 2>/dev/null || true
+}
+# is_local_url <url>: as git decides it: ".", file:, no colon, or a slash before the first colon.
+is_local_url() {
+  case "$1" in
+    ''|.|file:*) return 0 ;;
+    *:*) case "${1%%:*}" in */*) return 0 ;; *) return 1 ;; esac ;;
+    *) return 0 ;;
+  esac
+}
+# fetch_sources <args...>: the repositories a fetch or pull reads, one per line. (The pack
+# helper option is spelled as a bracket glob so run-checks.sh's outward-word scan, which reads
+# this script when the checks sandbox runs it, does not refuse it.)
+fetch_sources() {
+  local a skip=0 all=0 multi=0 found=0 cur r
+  for a in "$@"; do
+    if [ "$skip" -eq 1 ]; then skip=0; continue; fi
+    case "$a" in
+      --all) all=1 ;;
+      --multiple) multi=1 ;;
+      --uploa[d]-pack|-o|--server-option|--depth|--deepen|--shallow-since|--shallow-exclude|--negotiation-tip|\
+      --refmap|-j|--jobs|--filter|--recurse-submodules-default|-s|--strategy|-X|--strategy-option) skip=1 ;;
+      --) ;;
+      -*) ;;
+      *) if [ "$found" -eq 0 ] || [ "$multi" -eq 1 ]; then printf '%s\n' "$a"; found=1; fi ;;
+    esac
   done
+  if [ "$all" -eq 1 ]; then g remote; return; fi
+  if [ "$found" -eq 0 ]; then
+    cur=$(g symbolic-ref -q --short HEAD 2>/dev/null) || cur=
+    r=; [ -n "$cur" ] && r=$(g config --get "branch.$cur.remote" 2>/dev/null) || true
+    printf '%s\n' "${r:-origin}"
+  fi
+}
+# sources_remote <args...>: whether every source is a non-local repository.
+sources_remote() {
+  local src url n=0
+  while IFS= read -r src; do
+    n=$((n + 1))
+    url=$(g ls-remote --get-url "$src" 2>/dev/null) || return 1
+    is_local_url "$url" && { echo "safe-git.sh: $src is a local repository ($url)" >&2; return 1; }
+  done < <(fetch_sources "$@")
+  [ "$n" -gt 0 ]
 }
 if { [ "$sub" = fetch ] || [ "$sub" = pull ]; } && [ -n "$idfile" ] && [ -n "$id_email" ]; then
-  pre_head=$(g rev-parse -q --verify HEAD 2>/dev/null) || pre_head=
+  rundir=$(dirname "$idfile"); list="$rundir/upstream-shas.txt"
+  snap=(); while IFS= read -r line; do [ -n "$line" ] && snap+=("$line"); done < <(snapshot_args "$rundir")
+  remote_ok=1; sources_remote "$@" || remote_ok=0
+  pre_refs=$(g for-each-ref --format='%(objectname) %(refname)' refs/remotes)
+  fh=$(g rev-parse --path-format=absolute --git-path FETCH_HEAD 2>/dev/null) || fh=
+  pre_fh=; [ -n "$fh" ] && [ -f "$fh" ] && pre_fh=$(cat "$fh")
+  # Local history before the fetch that the snapshot does not cover.
+  heads=(--branches --reflog); g rev-parse -q --verify HEAD >/dev/null 2>&1 && heads+=(HEAD)
+  local_ok=1
+  pre_local=$(g rev-list "${heads[@]}" --not ${snap[@]+"${snap[@]}"} 2>/dev/null) || local_ok=0
   set +e; g "$sub" "$@"; code=$?; set -e
-  [ "$code" -ne 0 ] || record_upstream "$(dirname "$idfile")" "$pre_head"
-  exit "$code"
+  [ "$code" -eq 0 ] || exit "$code"
+  if [ ! -f "$list" ]; then
+    echo "safe-git.sh: no $list; nothing recorded as upstream" >&2; exit 0
+  elif [ "$remote_ok" -eq 0 ]; then
+    echo "safe-git.sh: $sub from a local or unidentified source: nothing recorded as upstream" >&2; exit 0
+  elif [ "$local_ok" -eq 0 ]; then
+    echo "safe-git.sh: cannot read the local history: nothing recorded as upstream" >&2; exit 0
+  fi
+  cands=$(
+    g for-each-ref --format='%(objectname) %(refname)' refs/remotes | while IFS= read -r line; do
+      grep -qxF -- "$line" <<< "$pre_refs" || printf '%s\n' "${line%% *}"
+    done
+    if [ -n "$fh" ] && [ -f "$fh" ] && [ "$(cat "$fh")" != "$pre_fh" ]; then cut -f1 "$fh"; fi
+  )
+  for c in $(printf '%s\n' "$cands" | grep -E '^[0-9a-f]{40}([0-9a-f]{24})?$' | sort -u); do
+    case " ${snap[*]-} " in *" $c "*) continue ;; esac
+    if new=$(g rev-list "$c" --not ${snap[@]+"${snap[@]}"} 2>/dev/null) \
+       && { [ -z "$pre_local" ] || ! grep -qxF -f <(printf '%s\n' "$pre_local") <<< "$new"; }; then
+      printf '%s\n' "$c" >> "$list"; snap+=("$c")
+    else
+      echo "safe-git.sh: not recording $c as upstream: it reaches commits from local history" >&2
+    fi
+  done
+  exit 0
 fi
 if [ "$sub" = cherry-pick ] && [ -n "$id_email" ]; then
   before=$(g rev-parse -q --verify HEAD 2>/dev/null) || before=

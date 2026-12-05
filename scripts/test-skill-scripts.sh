@@ -1419,7 +1419,10 @@ run="$tmp/run-identity-upstream"; score 1 10 true
 printf '{"name":"Dev One","email":"dev@example.com"}\n' > "$run/identity.json"
 uw="$run/worktree"; newrepo "$uw"; git -C "$uw" rev-parse HEAD > "$run/base.txt"
 ubase=$(git -C "$uw" symbolic-ref --short HEAD)
-upsrc="$tmp/upstream-src"; git clone -q "$uw" "$upsrc"; git -C "$uw" remote add origin "$upsrc"
+# The upstream is served through the ext:: transport, offline: safe-git.sh records nothing
+# fetched from ".", a local path or a file:// URL.
+upsrc="$tmp/upstream-src"; git clone -q "$uw" "$upsrc"
+git -C "$uw" config protocol.ext.allow always; git -C "$uw" remote add origin "ext::git %s $upsrc"
 git -C "$uw" fetch -q origin
 { cat "$run/base.txt"; git -C "$uw" for-each-ref --format='%(objectname)' refs/remotes; } > "$run/upstream-shas.txt"   # SKILL.md step 5
 for i in 1 2; do echo "u$i" > "$upsrc/u$i.txt"; git -C "$upsrc" add "u$i.txt"
@@ -1481,6 +1484,46 @@ git -C "$uw" reset -q --hard "$w1"; "$scripts/safe-git.sh" -C "$uw" rebase -q "$
 set +e; out=$("$scripts/record-round.sh" "$run" 1); code=$?; set -e
 [ "$code" -eq 0 ] && [ "$(decision)" = "finish/ten" ] \
   && ok "record-round: a rebase onto upstream fetched through safe-git.sh (others' commits under the run's) passes" || bad "record-round rebase (exit $code): $out"
+# Repro A: a local side branch fetched as if it were upstream (`fetch . side:refs/remotes/..`)
+# records nothing (a local source), so merging it still flags its wrong-author commit.
+# side2 starts at the base, so it shares no commit with the run's line before the merge.
+git -C "$uw" reset -q --hard "$w1"; git -C "$uw" checkout -qb side2 "$(cat "$run/base.txt")"
+echo s2 > "$uw/s2.txt"; git -C "$uw" add s2.txt; git -C "$uw" commit -qm "side2, wrong"
+s2=$(git -C "$uw" rev-parse HEAD); s2s=$(git -C "$uw" rev-parse --short HEAD); git -C "$uw" checkout -q work
+out=$("$scripts/safe-git.sh" -C "$uw" fetch -q . side2:refs/remotes/x/y 2>&1) || true
+"$scripts/safe-git.sh" -C "$uw" merge -q --no-ff -m "merge side2" side2 >/dev/null
+set +e; "$scripts/record-round.sh" "$run" 1 >/dev/null 2>&1; code=$?; set -e
+rs=$(cat "$run/rounds/1/round-score.json")
+! grep -qx "$s2" "$run/upstream-shas.txt" && [[ "$out" == *"nothing recorded"* ]] && [ "$code" -eq 1 ] \
+  && [ "$(field "$rs" "j.failed.find(f=>f.id==='commit-identity').reason.includes('$s2s')")" = true ] \
+  && ok "safe-git.sh: a fetch from a local source records nothing; merging that branch still fails the gate (repro A)" \
+  || bad "repro A (exit $code): $out; $(cat "$run/upstream-shas.txt")"
+git -C "$uw" update-ref -d refs/remotes/x/y
+# Repro B: a remote-tracking ref pointed at the side branch, then a benign fetch: only refs the
+# fetch changed are candidates, so the planted one is not recorded.
+git -C "$uw" update-ref refs/remotes/o/z side2
+"$scripts/safe-git.sh" -C "$uw" fetch -q origin >/dev/null 2>&1 || true
+set +e; "$scripts/record-round.sh" "$run" 1 >/dev/null 2>&1; code=$?; set -e
+! grep -qx "$s2" "$run/upstream-shas.txt" && [ "$code" -eq 1 ] \
+  && ok "safe-git.sh: a planted remote-tracking ref is not recorded by a later fetch; the gate still fails (repro B)" \
+  || bad "repro B (exit $code): $(cat "$run/upstream-shas.txt")"
+git -C "$uw" update-ref -d refs/remotes/o/z
+# A real remote that serves a commit from local history (here the side branch pushed there):
+# the fetched ref changed, but it reaches a local commit not covered by the snapshot.
+git -C "$uw" push -q "$upsrc" side2:refs/heads/leak
+"$scripts/safe-git.sh" -C "$uw" fetch -q origin >/dev/null 2>&1 || true
+set +e; "$scripts/record-round.sh" "$run" 1 >/dev/null 2>&1; code=$?; set -e
+[ "$(git -C "$uw" rev-parse -q --verify refs/remotes/origin/leak)" = "$s2" ] && ! grep -qx "$s2" "$run/upstream-shas.txt" && [ "$code" -eq 1 ] \
+  && ok "safe-git.sh: a fetched SHA that is in local history is not recorded; the gate still fails" \
+  || bad "local-history fetch (exit $code): $(cat "$run/upstream-shas.txt")"
+git -C "$upsrc" branch -q -D leak
+# A multi-ref fetch into FETCH_HEAD only: every entry is recorded.
+for b in ma mb; do git -C "$upsrc" checkout -q -b "$b" "$ubase"; echo "$b" > "$upsrc/$b.txt"; git -C "$upsrc" add "$b.txt"
+  GIT_AUTHOR_EMAIL=other@example.com GIT_COMMITTER_EMAIL=other@example.com git -C "$upsrc" commit -qm "$b"; done
+git -C "$upsrc" checkout -q "$ubase"
+"$scripts/safe-git.sh" -C "$uw" fetch -q --refmap= origin refs/heads/ma refs/heads/mb >/dev/null 2>&1 || true
+! git -C "$uw" rev-parse -q --verify refs/remotes/origin/ma >/dev/null && grep -qx "$(git -C "$upsrc" rev-parse ma)" "$run/upstream-shas.txt" && grep -qx "$(git -C "$upsrc" rev-parse mb)" "$run/upstream-shas.txt" \
+  && ok "safe-git.sh: a multi-ref fetch records every FETCH_HEAD entry" || bad "multi-ref FETCH_HEAD: $(cat "$run/upstream-shas.txt")"
 
 echo "$pass passed, $failn failed"
 [ "$failn" -eq 0 ]
