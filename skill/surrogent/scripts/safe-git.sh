@@ -23,9 +23,20 @@
 #
 # Commit identity. When an identity is set, it adds -c user.name=<name> -c user.email=<email>
 # to those last options and exports GIT_AUTHOR_NAME/EMAIL and GIT_COMMITTER_NAME/EMAIL, so
-# every commit it makes has that author and committer, whatever the repository's config, an
-# earlier -c or the environment say (only an explicit --author can still change the author;
-# record-round.sh catches that). The identity comes from, in this order:
+# the repository's config, an earlier -c or the environment cannot change it. What that
+# guarantees, for git run through this script:
+#   - the committer of every commit it creates or rewrites is the identity;
+#   - the author of a new commit (commit, merge, revert) is the identity;
+#   - commit --amend, -C and -c keep the old commit's author in plain git; here they get
+#     --reset-author, so the author is the identity too (unless --author is given);
+#   - cherry-pick keeps the picked commits' authors in plain git and has no --reset-author;
+#     here, when it completes (exit 0), the commits it made are written again with the same
+#     trees and messages and the identity as author. Commits from a cherry-pick that stopped
+#     on a conflict before `cherry-pick --continue` keep their authors;
+#   - rebase keeps the authors of the commits it replays (by design: upstream commits stay
+#     theirs, and the run's own already have the identity), and an explicit --author wins.
+# record-round.sh checks every commit the run made and fails a gate on any other email.
+# The identity comes from, in this order:
 #   1. $SURROGENT_RUN_DIR/identity.json, when SURROGENT_RUN_DIR is set and the file exists;
 #   2. else <run>/identity.json when git works in <run>/worktree (the skill's worktree), so
 #      a worker's commit gets it without passing anything;
@@ -76,6 +87,12 @@ read_identity() {
   ' "$1" || die "cannot use the commit identity in $1"
 }
 idfile=
+# SURROGENT_RUN_DIR's identity applies to every repository this script touches while the
+# variable is set, not only to the run's worktree. That is acceptable: the skill sets it only
+# per command, on run-checks.sh and verify-clean.sh calls (whose sandboxed commands get a clean
+# environment without it) and in the backtest, whose session works only on its one snapshot;
+# and the identity is the one resolved for this task's repository, so a commit elsewhere in
+# that session would get the task's identity, never a less specific one.
 if [ -n "${SURROGENT_RUN_DIR:-}" ] && [ -f "$SURROGENT_RUN_DIR/identity.json" ]; then
   idfile="$SURROGENT_RUN_DIR/identity.json"
 elif top=$(git ${opts[@]+"${opts[@]}"} "${off[@]}" rev-parse --show-toplevel 2>/dev/null) && [ -n "$top" ] \
@@ -100,11 +117,46 @@ if [ -n "$id_email" ]; then
   export GIT_AUTHOR_NAME="$id_name" GIT_AUTHOR_EMAIL="$id_email" GIT_COMMITTER_NAME="$id_name" GIT_COMMITTER_EMAIL="$id_email"
 fi
 sub=$1; shift
+g() { git ${opts[@]+"${opts[@]}"} "${off[@]}" "$@"; }
+# has_arg <pattern...>: whether an argument before "--" matches one of the glob patterns.
+has_arg() {
+  local a p
+  for a in ${args[@]+"${args[@]}"}; do
+    [ "$a" = -- ] && return 1
+    for p in "$@"; do
+      # shellcheck disable=SC2254  # the patterns are globs on purpose
+      case "$a" in $p) return 0 ;; esac
+    done
+  done
+  return 1
+}
+args=("$@")
 case "$sub" in
-  commit) extra=(--no-verify) ;;
+  commit) extra=(--no-verify)
+    if [ -n "$id_email" ] && has_arg --amend '-C*' '-c*' '--reuse-message*' '--reedit-message*' \
+       && ! has_arg '--author*' --reset-author; then
+      extra+=(--reset-author)
+    fi ;;
   status) extra=(--ignore-submodules=all) ;;
   diff) extra=(--no-ext-diff --ignore-submodules=all) ;;
   show|log) extra=(--no-ext-diff) ;;
   *) extra=() ;;
 esac
+if [ "$sub" = cherry-pick ] && [ -n "$id_email" ]; then
+  before=$(g rev-parse -q --verify HEAD 2>/dev/null) || before=
+  set +e; g cherry-pick "$@"; code=$?; set -e
+  after=$(g rev-parse -q --verify HEAD 2>/dev/null) || after=
+  if [ "$code" -eq 0 ] && [ -n "$before" ] && [ -n "$after" ] && [ "$after" != "$before" ]; then
+    # Write the new commits again on top of $before: same tree and message, the identity as
+    # author and committer (commit-tree takes both from the environment and runs no hook).
+    new=$before
+    for c in $(g rev-list --reverse --first-parent "$before..$after"); do
+      new=$(g show -s --format=%B "$c" | g commit-tree "$(g rev-parse "$c^{tree}")" -p "$new" -F -) \
+        || die "cherry-pick done, but writing $c again with the identity failed; HEAD is still $after"
+    done
+    g update-ref -m "safe-git.sh: cherry-pick with the commit identity" HEAD "$new" "$after" \
+      || die "cherry-pick done, but moving HEAD to the re-authored $new failed; HEAD is still $after"
+  fi
+  exit "$code"
+fi
 exec git ${opts[@]+"${opts[@]}"} "${off[@]}" "$sub" ${extra[@]+"${extra[@]}"} "$@"

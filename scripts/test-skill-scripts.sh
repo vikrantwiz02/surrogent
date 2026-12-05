@@ -948,6 +948,36 @@ set +e; out=$(SURROGENT_GIT_NAME="Dev One" SURROGENT_GIT_EMAIL=other@example.com
 [ "$code" -eq 2 ] && [ "$(git -C "$idrun/worktree" rev-parse HEAD)" = "$h0" ] && [[ "$out" == *other@example.com* ]] \
   && ok "safe-git.sh identity: env and identity.json that disagree exit 2 and commit nothing" || bad "safe-git identity conflict (exit $code): $out"
 git -C "$idrun/worktree" checkout -q -- a.txt
+# Amend and cherry-pick of someone else's commit: git keeps that author unless told
+# otherwise, so safe-git.sh adds --reset-author to commit --amend (and -C/-c) and re-authors
+# the commits a completed cherry-pick made.
+sga=$(PATH="$tmp/fakegit:$PATH" SURROGENT_GIT_NAME="Dev One" SURROGENT_GIT_EMAIL=dev@example.com \
+  "$scripts/safe-git.sh" -C /r commit --amend --no-edit | tr '\n' ' ')
+[ "$sga" = "-C /r $sgoff $sgid commit --no-verify --reset-author --amend --no-edit " ] \
+  && ok "safe-git.sh identity: commit --amend gets --reset-author" || bad "safe-git amend args: $sga"
+sga=$(PATH="$tmp/fakegit:$PATH" SURROGENT_GIT_NAME="Dev One" SURROGENT_GIT_EMAIL=dev@example.com \
+  "$scripts/safe-git.sh" -C /r commit --amend --author="X <x@example.com>" --no-edit | tr '\n' ' ')
+sgb=$(PATH="$tmp/fakegit:$PATH" "$scripts/safe-git.sh" -C /r commit --amend --no-edit | tr '\n' ' ')
+[ "$sga" = "-C /r $sgoff $sgid commit --no-verify --amend --author=X <x@example.com> --no-edit " ] \
+  && [ "$sgb" = "-C /r $sgoff commit --no-verify --amend --no-edit " ] \
+  && ok "safe-git.sh identity: no --reset-author with an explicit --author, or without an identity" || bad "safe-git amend args: $sga / $sgb"
+idw="$idrun/worktree"; ibr=$(git -C "$idw" symbolic-ref --short HEAD)
+echo 5 > "$idw/a.txt"; GIT_AUTHOR_EMAIL=other@example.com GIT_AUTHOR_NAME=Other git -C "$idw" commit -qam theirs
+"$scripts/safe-git.sh" -C "$idw" commit -q --amend --no-edit >/dev/null 2>&1 || true
+[ "$(git -C "$idw" log -1 --format='%an|%ae|%ce|%s')" = "Dev One|dev@example.com|dev@example.com|theirs" ] \
+  && ok "safe-git.sh identity: amending someone else's commit makes the identity its author" \
+  || bad "safe-git amend author: $(git -C "$idw" log -1 --format='%an|%ae|%ce|%s')"
+git -C "$idw" checkout -qb picks-from
+for i in 1 2; do echo "p$i" > "$idw/p$i.txt"; git -C "$idw" add "p$i.txt"
+  GIT_AUTHOR_EMAIL=other@example.com GIT_AUTHOR_NAME=Other git -C "$idw" commit -qm "pick $i"; done
+git -C "$idw" checkout -q "$ibr"; h0=$(git -C "$idw" rev-parse HEAD)
+set +e; "$scripts/safe-git.sh" -C "$idw" cherry-pick picks-from~1 picks-from >/dev/null 2>&1; code=$?; set -e
+picked=$(git -C "$idw" log --format='%an|%ae|%ce|%s' "$h0..HEAD" | tr '\n' ';')
+[ "$code" -eq 0 ] && [ "$picked" = "Dev One|dev@example.com|dev@example.com|pick 2;Dev One|dev@example.com|dev@example.com|pick 1;" ] \
+  && [ "$(git -C "$idw" rev-parse "HEAD^{tree}")" = "$(git -C "$idw" rev-parse "picks-from^{tree}")" ] \
+  && [ -z "$(git -C "$idw" status --porcelain)" ] \
+  && ok "safe-git.sh identity: a cherry-pick of someone else's commits makes the identity their author (same trees and messages)" \
+  || bad "safe-git cherry-pick (exit $code): $picked"
 
 # --- process group: nothing a check starts outlives run-checks.sh ---
 # The check leaves two background sleeps (one ignoring TERM) and exits. Both must be gone
@@ -1372,6 +1402,55 @@ rs=$(cat "$run/rounds/1/round-score.json")
 [ "$code" -eq 0 ] && [ "$(decision)" = "finish/ten" ] && [ "$(field "$rs" 'j.score === 10 && j.gatesPassed && j.failed.length === 0')" = true ] \
   && ok "record-round: once the commits are fixed, re-recording restores the round's own score" \
   || bad "record-round identity restore (exit $code): $out; $rs"
+
+# Only commits the run made are checked: the first-parent line from HEAD, without anything
+# reachable from base.txt, from the branch the run started from (base-ref.txt) or from a
+# remote-tracking branch. Upstream commits that a merge or a rebase brings in are not flagged.
+run="$tmp/run-identity-upstream"; score 1 10 true
+printf '{"name":"Dev One","email":"dev@example.com"}\n' > "$run/identity.json"
+uw="$run/worktree"; newrepo "$uw"; git -C "$uw" rev-parse HEAD > "$run/base.txt"
+ubase=$(git -C "$uw" symbolic-ref --short HEAD); printf '%s\n' "$ubase" > "$run/base-ref.txt"
+git -C "$uw" checkout -qb up
+for i in 1 2; do echo "u$i" > "$uw/u$i.txt"; git -C "$uw" add "u$i.txt"
+  GIT_AUTHOR_EMAIL=other@example.com GIT_COMMITTER_EMAIL=other@example.com git -C "$uw" commit -qm "up $i"; done
+git -C "$uw" checkout -qb work "$(cat "$run/base.txt")"
+echo w > "$uw/w.txt"; "$scripts/safe-git.sh" -C "$uw" add w.txt; "$scripts/safe-git.sh" -C "$uw" commit -qm mine
+w1=$(git -C "$uw" rev-parse HEAD)
+"$scripts/safe-git.sh" -C "$uw" merge -q --no-ff -m "merge up" up >/dev/null
+set +e; out=$("$scripts/record-round.sh" "$run" 1); code=$?; set -e
+[ "$code" -eq 0 ] && [ "$(decision)" = "finish/ten" ] \
+  && ok "record-round: merging an upstream branch with other authors' commits passes" || bad "record-round upstream merge (exit $code): $out"
+git -C "$uw" reset -q --hard "$w1"; git -C "$uw" merge -q --no-ff -m "plain merge" up   # the merge commit as t@example.com
+set +e; out=$("$scripts/record-round.sh" "$run" 1 2>/dev/null); code=$?; set -e
+rs=$(cat "$run/rounds/1/round-score.json")
+[ "$code" -eq 1 ] && [ "$(field "$rs" 'j.failed.filter(f=>f.id==="commit-identity").length')" = 1 ] \
+  && [ "$(field "$rs" 'j.failed.find(f=>f.id==="commit-identity").reason.includes("author t@example.com")')" = true ] \
+  && [ "$(field "$rs" 'j.failed.find(f=>f.id==="commit-identity").reason.includes("other@example.com")')" = false ] \
+  && ok "record-round: a merge commit made with another identity still fails (the merged commits do not)" \
+  || bad "record-round wrong merge commit (exit $code): $rs"
+git -C "$uw" reset -q --hard "$(cat "$run/base.txt")"; echo w2 > "$uw/w.txt"; git -C "$uw" add w.txt; git -C "$uw" commit -qm "mine, wrong"
+"$scripts/safe-git.sh" -C "$uw" merge -q --no-ff -m "merge up" up >/dev/null
+set +e; out=$("$scripts/record-round.sh" "$run" 1 2>/dev/null); code=$?; set -e
+rs=$(cat "$run/rounds/1/round-score.json")
+[ "$code" -eq 1 ] && [ "$(field "$rs" 'j.failed.filter(f=>f.id==="commit-identity").length')" = 1 ] \
+  && [ "$(field "$rs" 'j.failed.find(f=>f.id==="commit-identity").reason.split("(author").length')" = 2 ] \
+  && ok "record-round: a run commit with another author on the first-parent line still fails after a merge" \
+  || bad "record-round wrong run commit before merge (exit $code): $rs"
+# Rebase onto the moved base: the branch the run started from gains others' commits.
+git -C "$uw" reset -q --hard "$w1"; git -C "$uw" checkout -q "$ubase"; git -C "$uw" merge -q --ff-only up; git -C "$uw" checkout -q work
+"$scripts/safe-git.sh" -C "$uw" rebase -q "$ubase" >/dev/null 2>&1
+[ "$(git -C "$uw" rev-list --count "$(cat "$run/base.txt")..HEAD")" = 3 ] || bad "rebase setup: $(git -C "$uw" log --oneline)"
+set +e; out=$("$scripts/record-round.sh" "$run" 1); code=$?; set -e
+[ "$code" -eq 0 ] && [ "$(decision)" = "finish/ten" ] \
+  && ok "record-round: a rebase onto the moved base branch (others' commits under the run's) passes" || bad "record-round rebase (exit $code): $out"
+mv "$run/base-ref.txt" "$run/base-ref.off"
+set +e; out=$("$scripts/record-round.sh" "$run" 1 2>/dev/null); code=$?; set -e
+[ "$code" -eq 1 ] && ok "record-round: control: without base-ref.txt the moved base's commits count as the run's" || bad "record-round rebase control (exit $code)"
+mv "$run/base-ref.off" "$run/base-ref.txt"
+# The same through a remote-tracking branch instead of base-ref.txt.
+rm "$run/base-ref.txt"; git -C "$uw" update-ref refs/remotes/origin/main up
+set +e; out=$("$scripts/record-round.sh" "$run" 1); code=$?; set -e
+[ "$code" -eq 0 ] && ok "record-round: commits on a remote-tracking branch count as upstream" || bad "record-round remote-tracking (exit $code): $out"
 
 echo "$pass passed, $failn failed"
 [ "$failn" -eq 0 ]

@@ -16,8 +16,13 @@
 # Only the owner deletes a marker.
 #
 # Commit identity: <run-dir>/identity.json must exist (the output of `surrogent-brain identity`,
-# null for none). When it holds an identity, every commit in <run-dir>/worktree since
-# <run-dir>/base.txt must have that author email and committer email. If one does not, the
+# null for none). When it holds an identity, every commit the run made in <run-dir>/worktree
+# must have that author email and committer email. The run's commits are the first-parent
+# line from HEAD, without any commit reachable from base.txt, from the branch the run started
+# from (<run-dir>/base-ref.txt, a branch name; optional) or from a remote-tracking branch. So
+# the upstream commits a merge brings in (second parents) or a rebase onto the moved base
+# branch or a remote branch puts under the run's commits are never flagged, while every commit
+# on the run's own line, merge commits included, is. If one does not, the
 # round fails a gate whatever the grader wrote: round-score.json and the history entry get
 # gatesPassed false, a score of at most 6 and a failed item {"id": "commit-identity", "text",
 # "reason"} naming each wrong commit (the brain's own score is kept in that item, so
@@ -49,8 +54,17 @@ commits=
 if [ -n "$want" ]; then
   [ -d "$run/worktree" ] && [ -f "$run/base.txt" ] \
     || { echo "record-round.sh: identity set but no $run/worktree and $run/base.txt to check commits in" >&2; exit 2; }
-  commits=$("$here/safe-git.sh" -C "$run/worktree" log --format='%h %ae %ce' "$(tr -d '[:space:]' < "$run/base.txt")..HEAD") \
-    || { echo "record-round.sh: cannot list the commits since base.txt in $run/worktree" >&2; exit 2; }
+  upstream=("$(tr -d '[:space:]' < "$run/base.txt")")
+  if [ -s "$run/base-ref.txt" ]; then
+    bref=$(tr -d '[:space:]' < "$run/base-ref.txt")
+    if "$here/safe-git.sh" -C "$run/worktree" rev-parse -q --verify "refs/heads/$bref^{commit}" >/dev/null 2>&1; then
+      upstream+=("refs/heads/$bref")
+    else
+      echo "record-round.sh: base-ref.txt names no branch ($bref); checking from base.txt only" >&2
+    fi
+  fi
+  commits=$("$here/safe-git.sh" -C "$run/worktree" log --first-parent --format='%h %ae %ce' HEAD --not "${upstream[@]}" --remotes) \
+    || { echo "record-round.sh: cannot list the run's commits in $run/worktree" >&2; exit 2; }
 fi
 # shellcheck disable=SC2016  # JavaScript, not shell
 node -e '
@@ -70,8 +84,8 @@ node -e '
   }
   if (wrong.length) {
     s.failed.push({ id: "commit-identity", pass: false,
-      text: `Every commit since the base has author and committer email ${want}.`,
-      reason: `commits not made as ${want}: ${wrong.join("; ")}; rewrite them through safe-git.sh, which sets the identity (for example reset --soft to base.txt and commit again)`,
+      text: `Every commit the run made has author and committer email ${want}.`,
+      reason: `commits not made as ${want}: ${wrong.join("; ")}; rewrite them through safe-git.sh, which sets the identity (commit --amend --no-edit for the last one, merge commits included, or reset --soft to base.txt and commit again)`,
       before: { score: s.score, gatesPassed: s.gatesPassed } });
     s.gatesPassed = false;
     s.score = Math.min(s.score, 6);
