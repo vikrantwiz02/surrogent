@@ -1,0 +1,16 @@
+- id: lfx-eligibility-confirmed
+  text: "The applicant meets the mentee eligibility statements (18+, work-eligible, not in another LF mentorship, compliance) and has a mentee profile before applying."
+  weight: 5
+  gate: true
+- id: lfx-program-prereqs-met
+  text: "Everything the specific program page requires (its own prerequisites, term dates, application status Accepting) was read and satisfied."
+  weight: 5
+  gate: true
+- id: lfx-project-ai-policy-checked
+  text: "The project's own contribution/AI policy (e.g. in its CONTRIBUTING file or program listing) was checked and followed, since no program-wide AI rule is published."
+  weight: 4
+  gate: false
+- id: lfx-max-three-applications
+  text: "No more than 3 open applications at once."
+  weight: 3
+  gate: false

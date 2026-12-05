@@ -1,0 +1,8 @@
+- id: gsoc-proposal
+  text: Link the proposal and the issue
+  weight: 5
+  gate: true
+- id: gsoc-extra
+  text: Extra
+  weight: 1
+  gate: false

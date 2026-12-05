@@ -1,0 +1,28 @@
+- id: gsoc-org-ai-policy-checked
+  text: "The org's own AI/LLM policy was read and the proposal and any code PR comply with it (including any ban on AI-written proposals or LLM-generated code)."
+  weight: 5
+  gate: true
+- id: gsoc-contacted-org-before-pr
+  text: "The contributor contacted the org through its own channels before opening a PR, and followed the org's contributor guide."
+  weight: 4
+  gate: true
+- id: gsoc-proposal-via-gsoc-site
+  text: "The proposal is submitted through the GSoC site (not directly to the org), is the contributor's individual work, and at most two proposals exist."
+  weight: 5
+  gate: true
+- id: gsoc-proposal-original-and-specific
+  text: "The proposal is in the contributor's own words with detailed goals, methodology and a clear timeline, and contains no placeholder or generic filler."
+  weight: 4
+  gate: false
+- id: gsoc-org-prereqs-met
+  text: "Org-specific pre-requisites (chat channel membership, template, required questions, required PRs, contribution links, intro video) are met."
+  weight: 4
+  gate: true
+- id: gsoc-pr-understood
+  text: "The contributor can explain and has verified every line in the PR, whether or not AI assisted."
+  weight: 4
+  gate: false
+- id: gsoc-dates-2027
+  text: "Submission is before the contributor application deadline (2027: Mar 30, 18:00 UTC) and the project scope matches Small/Medium/Large hours."
+  weight: 3
+  gate: false

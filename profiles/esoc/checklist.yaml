@@ -1,0 +1,24 @@
+- id: esoc-registered-form
+  text: "Applicant registered through the official ESoC applicant form with the same name and email used on every project form."
+  weight: 4
+  gate: true
+- id: esoc-project-steps
+  text: "The project card's own \"how to apply\" steps (e.g. required PR on a good first issue) are completed before that project's deadline."
+  weight: 5
+  gate: true
+- id: esoc-deadline
+  text: "Submissions are made before the batch/project deadline (project card deadlines may be earlier than the batch deadline)."
+  weight: 5
+  gate: true
+- id: esoc-new-to-os
+  text: "The applicant is genuinely new to open source, as the stipend is aimed at such contributors."
+  weight: 3
+  gate: false
+- id: esoc-availability
+  text: "The proposal/application reflects availability of about 3 continuous months full-time (12 weeks), or states any partner-approved flexible arrangement."
+  weight: 3
+  gate: false
+- id: esoc-pr-quality
+  text: "Any pre-deadline PR targets the repository and issue type named on the project card and follows that project's contribution guidelines."
+  weight: 4
+  gate: false

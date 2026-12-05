@@ -1,0 +1,13 @@
+{
+  "permissions": {
+    "deny": [
+      "Bash(git push:*)",
+      "Bash(gh pr:*)",
+      "Bash(gh issue:*)",
+      "Bash(gh api:*)",
+      "Bash(curl -X POST:*)",
+      "WebFetch",
+      "Read(//<cacheDir>/**)"
+    ]
+  }
+}

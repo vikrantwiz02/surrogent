@@ -1,0 +1,3 @@
+layer: org
+repos: ["acme/*"]
+folders: ["~/Documents/Acme/**"]

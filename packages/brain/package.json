@@ -1,0 +1,29 @@
+{
+  "name": "@surrogent/brain",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "vitest run",
+    "build": "tsc -p tsconfig.build.json && chmod +x dist/cli.js"
+  },
+  "dependencies": {
+    "picomatch": "^4.0.0",
+    "yaml": "^2.6.0",
+    "zod": "^3.23.0",
+    "commander": "^12.1.0"
+  },
+  "bin": {
+    "surrogent-brain": "dist/cli.js"
+  },
+  "devDependencies": {
+    "execa": "^9.5.0"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "main": "./dist/index.js"
+}

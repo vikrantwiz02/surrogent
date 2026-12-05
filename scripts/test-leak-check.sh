@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# ok and bad always return 0, so "A && ok || bad" is a safe if-then-else here.
+# shellcheck disable=SC2015
 # Tests scripts/leak-check.sh against a throwaway git repo with planted files.
 set -euo pipefail
 

@@ -1,0 +1,12 @@
+- id: season-of-docs-confirm-cycle-open
+  text: "Before relying on any Season of Docs rule, confirm on the official site that a cycle is actually open; the latest published cycle is 2024."
+  weight: 5
+  gate: true
+- id: season-of-docs-org-hires-writer
+  text: "The contributor understands that in the grant model the participating organization hires the technical writer directly, and that any application goes via the organization."
+  weight: 3
+  gate: false
+- id: season-of-docs-no-invented-rules
+  text: "No timeline, stipend or AI rule is asserted for Season of Docs unless a source dated for that cycle is cited."
+  weight: 4
+  gate: false

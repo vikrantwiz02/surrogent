@@ -1,0 +1,12 @@
+attribution: ask
+profileDirs:
+  - ~/.surrogent/public/profiles
+roles:
+  planner: { model: opus, effort: high }
+  worker: { model: opus, effort: xhigh }
+  grader: { model: opus, effort: high }
+  reviewer2: { model: fable, effort: high }
+  lessons: { model: sonnet, effort: medium }
+limits:
+  maxRounds: 5
+  plateauRounds: 2

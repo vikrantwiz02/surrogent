@@ -1,0 +1,20 @@
+{
+  "name": "@surrogent/backtest",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "vitest run",
+    "build": "tsc -p tsconfig.build.json && chmod +x dist/cli.js"
+  },
+  "dependencies": {
+    "execa": "^9.5.0",
+    "yaml": "^2.6.0",
+    "zod": "^3.23.0",
+    "@surrogent/brain": "workspace:*",
+    "commander": "^12.1.0"
+  },
+  "bin": {
+    "surrogent-backtest": "dist/cli.js"
+  }
+}

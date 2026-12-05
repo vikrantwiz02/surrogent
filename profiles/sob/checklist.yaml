@@ -1,0 +1,32 @@
+- id: sob-track-eligibility
+  text: "Applicant is enrolled in a university or high school program and has applied via the developer or designer track form."
+  weight: 4
+  gate: true
+- id: sob-proposal-deadline
+  text: "Proposal is submitted on the portal before the published proposal deadline (Apr 20 in 2026 per the guide)."
+  weight: 5
+  gate: true
+- id: sob-original-proposal
+  text: "Proposal is written by the applicant, does not copy the project idea or organization description, and cites sources."
+  weight: 5
+  gate: true
+- id: sob-proposal-sections
+  text: "Proposal contains contact info, synopsis, phased plan with required/optional deliverables, dated timeline, community benefit and biography with prior contribution links."
+  weight: 4
+  gate: false
+- id: sob-doc-access
+  text: "Proposal Google Doc is shared as \"anyone can edit\" so mentors can comment."
+  weight: 3
+  gate: false
+- id: sob-public-contribution
+  text: "A public patch or PR to the chosen project exists, and open PRs are followed through to merge or closure."
+  weight: 4
+  gate: false
+- id: sob-max-three
+  text: "No more than three proposals are submitted."
+  weight: 3
+  gate: false
+- id: sob-public-comms
+  text: "Questions to mentors are asked in public channels after reading project docs."
+  weight: 2
+  gate: false

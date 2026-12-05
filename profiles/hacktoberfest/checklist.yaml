@@ -1,0 +1,24 @@
+- id: hacktoberfest-edition-checked
+  text: "The contributor has confirmed which edition is live and whether it counts PR/MRs at all (2026 did not); PR-based rules are applied only if the edition states them."
+  weight: 5
+  gate: true
+- id: hacktoberfest-opted-in-repo
+  text: "The target repo has the `hacktoberfest` topic or the maintainer has invited the contribution (PR-based editions)."
+  weight: 4
+  gate: true
+- id: hacktoberfest-not-spam
+  text: "The PR/MR is a genuine, human-reviewed change (not automated whitespace/typo scripts, not reused commits) and would not be labelled spam or invalid."
+  weight: 5
+  gate: true
+- id: hacktoberfest-within-window
+  text: "The PR/MR was opened within the edition's contribution window (October 1-31 in PR-based editions)."
+  weight: 3
+  gate: false
+- id: hacktoberfest-maintainer-accept
+  text: "Acceptance is by the maintainer (merge, approving review or `hacktoberfest-accepted`); the contributor never adds the label themselves."
+  weight: 4
+  gate: false
+- id: hacktoberfest-follows-contributing
+  text: "The PR follows the repo's CONTRIBUTING.md and code of conduct and targets a clearly scoped issue."
+  weight: 3
+  gate: false

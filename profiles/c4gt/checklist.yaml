@@ -1,0 +1,28 @@
+- id: c4gt-claimed-by-comment
+  text: "The contributor commented on the GitHub ticket to apply and was assigned by the ticket owner before opening a PR (design/mentorship/advisory tickets: applied via the linked form instead)."
+  weight: 5
+  gate: true
+- id: c4gt-ticket-labelled
+  text: "The ticket is a C4GT ticket (label \"DMP 2026\" or \"C4GT Community\") and the PR addresses that ticket's stated scope."
+  weight: 4
+  gate: true
+- id: c4gt-mentor-contacted
+  text: "The contributor clarified the work with the ticket's mentor before starting."
+  weight: 2
+  gate: false
+- id: c4gt-pr-description
+  text: "PR has a clear title and a description covering the problem, the solution and context, and links the ticket."
+  weight: 4
+  gate: false
+- id: c4gt-small-commits-style
+  text: "Commits are small and atomic with clear messages; project style, linters and formatters are followed; DCO sign-off added if the repo requires it."
+  weight: 3
+  gate: false
+- id: c4gt-tests-docs
+  text: "Tests were added or updated with run instructions, docs updated, and merge conflicts resolved before review."
+  weight: 3
+  gate: false
+- id: c4gt-discord-linked
+  text: "Discord and GitHub are linked via the C4GT Support Bot so points can be allocated."
+  weight: 2
+  gate: false
