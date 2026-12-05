@@ -33,7 +33,7 @@
 # The lock is a folder made with mkdir (atomic), holding the file "owner": pid, host, start
 # time (epoch seconds) and the process's own start time (so a reused pid is not mistaken for
 # the owner). lock exits 0 when it took the lock or already held it, 3 with "run is already
-# being worked on" when another live process holds it. A stale lock (its pid is not running
+# being worked on" when another live process holds it or is taking a stale one over. A stale lock (its pid is not running
 # on this host, or it is another host's and older than 6 hours) is taken over with a note on
 # stderr and in <run-dir>/lock.log: one taker at a time (<run-dir>/.lock.takeover) renames
 # the stale lock to a private name and removes it only if it still holds the owner that was
@@ -200,7 +200,8 @@ do_lock() {
     echo "run-state.sh: $note" >&2
     printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$note" >> "$run/lock.log"
   done
-  die "could not take the lock on $run"
+  echo "run-state.sh: run is already being worked on: $run (another process is taking over its lock)" >&2
+  exit 3
 }
 
 do_unlock() {

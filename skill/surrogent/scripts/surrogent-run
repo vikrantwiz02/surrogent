@@ -41,7 +41,8 @@
 #   - the output shows a usage-limit stop (the text "You've hit your ... limit" in the result,
 #     an API-error message or stderr, or rate_limit api_retry events before a failed end): set
 #     the status to waiting-limit with resetAt, add the run to ~/.surrogent/waiting.json, sleep
-#     until resetAt plus 2 minutes (30 minutes when no reset time can be read), then
+#     until resetAt (or now, when that is past) plus 2 minutes (30 minutes when no reset time
+#     can be read), then
 #     claude -p --resume <session> "Continue the surrogent run <run folder> from its saved state.";
 #   - anything else with the run unfinished: resume the same way after 60, 120 and 240 seconds;
 #     after a 4th such end, set the status to failed and stop (exit 1).
@@ -64,8 +65,15 @@
 # counts as unreadable. With no readable reset time the launcher retries every 30 minutes, and
 # after 24 hours of that sets the run to needs-owner. A limit that waiting does not lift (a
 # monthly spend limit, no extra usage or credits left) sets needs-owner at once.
-# TERM, HUP and INT stop the sleep or the claude call in progress at once, release the run's
-# lock and exit (143 or 130); a waiting run stays in waiting.json.
+# While it owns such a session entry (from the first wait until the run folder is known, or in
+# --resume-all) it holds the session's lock, ~/.surrogent/sessions/<id>/.lock (run-state.sh
+# lock rules), so two launchers never resume one session at once.
+# A limit message that names its reset time is always waited out (at least 2 minutes), even a
+# monthly spend limit.
+# TERM, HUP and INT stop the sleep or the claude call in progress at once (claude runs as the
+# leader of its own process group, and the whole group gets TERM; the launcher waits up to 5
+# seconds for it, then KILLs what is left), release the locks and exit (143 or 130); a waiting
+# run stays in waiting.json.
 # Exit codes: 0 done, 1 failed, 2 usage or setup error, 3 needs owner, 4 run is locked.
 #
 # For tests: SURROGENT_SLEEP_CMD replaces sleep (called as <cmd> <seconds>), SURROGENT_NOW
@@ -101,11 +109,26 @@ now() {
 }
 # The sleep and the claude call run in the background and are waited for, so a signal is
 # handled at once (see on_signal) instead of after they end.
+# Each runs as the leader of its own process group (set -m while it starts), so a signal can
+# stop it together with everything it started.
 child=
 nap() {
   [ "$1" -gt 0 ] || return 0
-  "${SURROGENT_SLEEP_CMD:-sleep}" "$1" & child=$!
+  set -m; "${SURROGENT_SLEEP_CMD:-sleep}" "$1" & child=$!; set +m
   wait "$child" || true
+  child=
+}
+# stop_child: TERM to the child's process group, up to 5 seconds for it to end, then KILL.
+# (Both are used only by on_signal, which the traps run.)
+# shellcheck disable=SC2329
+group_alive() { ps -axo pgid=,stat= | awk -v g="$1" '$1 == g && $2 !~ /^Z/ { found = 1 } END { exit !found }'; }
+# shellcheck disable=SC2329
+stop_child() {
+  local i=0
+  [ -n "$child" ] || return 0
+  kill -TERM -- "-$child" 2>/dev/null || kill -TERM "$child" 2>/dev/null || true
+  while [ "$i" -lt 50 ] && group_alive "$child"; do sleep 0.1; i=$((i + 1)); done
+  kill -KILL -- "-$child" 2>/dev/null || true
   child=
 }
 when() { date -r "$1" '+%a %d %b %Y %H:%M %Z' 2>/dev/null || date -d "@$1" '+%a %d %b %Y %H:%M %Z' 2>/dev/null || echo "$1"; }
@@ -253,7 +276,8 @@ if (mode === "parse") {
   }
   texts.push(err);
   const failed = Number(code) !== 0 || isError;
-  const perm = failed ? texts.find((t) => PERMANENT.test(t)) : undefined;
+  // A limit that waiting does not lift, unless the message says when it resets.
+  const perm = failed ? texts.find((t) => PERMANENT.test(t) && parseReset(t) === null) : undefined;
   if (perm !== undefined) console.log(`permanent=${(PERMANENT.exec(perm) || [""])[0]}`);
   const hit = texts.find((t) => LIMIT.test(t));
   const limit = hit !== undefined || (failed && retryRate);
@@ -342,14 +366,28 @@ release_lock() {
   "$rs" unlock "$held" --pid $$ >/dev/null 2>&1 || true
   held=
 }
+# --- the lock of a session that has no run folder yet: ~/.surrogent/sessions/<id>/.lock ---
+sess_lock=
+take_sess_lock() { # take_sess_lock <session id>
+  [ "$sess_lock" != "$1" ] || return 0
+  mkdir -p "$sur/sessions/$1"
+  "$rs" lock "$sur/sessions/$1" --pid $$ || return 1
+  sess_lock=$1
+}
+release_sess_lock() {
+  [ -n "$sess_lock" ] || return 0
+  "$rs" unlock "$sur/sessions/$sess_lock" --pid $$ >/dev/null 2>&1 || true
+  rmdir "$sur/sessions/$sess_lock" 2>/dev/null || true
+  sess_lock=
+}
 tmpd=$(mktemp -d "${TMPDIR:-/tmp}/surrogent-run.XXXXXX")
 # shellcheck disable=SC2329  # run by the traps below
-cleanup() { release_lock; rm -rf "$tmpd"; }
+cleanup() { release_lock; release_sess_lock; rm -rf "$tmpd"; }
 trap cleanup EXIT
 # shellcheck disable=SC2329  # run by the traps below
 on_signal() {
   trap - INT TERM HUP
-  [ -z "$child" ] || kill -TERM "$child" 2>/dev/null || true
+  stop_child
   exit "$1"
 }
 trap 'on_signal 130' INT
@@ -379,8 +417,10 @@ attempt() { # attempt <dir> <prompt> <session or empty> [launch file]
   [ -z "$3" ] || args+=(--resume "$3")
   args+=(--settings "$settings" --add-dir "$runs_root" --strict-mcp-config --output-format stream-json --verbose)
   a_code=0
+  set -m
   (cd "$1" && exec env SURROGENT_UNATTENDED=1 SURROGENT_CHECKS_APPROVED=1 SURROGENT_LOCK_PID=$$ "${watchdog[@]}" ${extra[@]+"${extra[@]}"} \
      claude "${args[@]}" < /dev/null > "$a_out" 2> "$a_err") & child=$!
+  set +m
   wait "$child" || a_code=$?
   child=
 }
@@ -418,7 +458,7 @@ owner_stop() {
 }
 # The waiting.json entry of a session that hit a limit before it made its run folder.
 sess_key=
-drop_sess_key() { [ -z "$sess_key" ] || waiting del "$sess_key" || true; sess_key=; }
+drop_sess_key() { [ -z "$sess_key" ] || waiting del "$sess_key" || true; sess_key=; release_sess_lock; }
 
 # drive <run or empty> <dir> <prompt> <session or empty> <repository top>: calls claude in
 # <dir> until the run ends.
@@ -461,8 +501,9 @@ drive_loop() {
       fails=0
       if [ -n "$an_reset" ]; then
         unread_since=
-        resume_at=$((an_reset + 120))
-        [ "$an_reset" -gt "$(now)" ] || resume_at=$(now)
+        resume_at=$(now)
+        [ "$an_reset" -le "$resume_at" ] || resume_at=$an_reset
+        resume_at=$((resume_at + 120))
       else
         [ -n "$unread_since" ] || unread_since=$(now)
         if [ $(( $(now) - unread_since )) -ge 86400 ]; then
@@ -475,6 +516,7 @@ drive_loop() {
         waiting put "$run" "$sid" "$an_reset_iso" "$resume_at" "$top"
       elif [ -n "$sid" ]; then
         [ -z "$sess_key" ] || [ "$sess_key" = "session:$sid" ] || drop_sess_key
+        take_sess_lock "$sid" || { say "session $sid is being resumed by another launcher; stopping"; return 4; }
         waiting put "" "$sid" "$an_reset_iso" "$resume_at" "$top" && sess_key="session:$sid"
       fi
       if [ -n "$an_reset" ]; then say "$name: usage limit reached; it resets $(when "$an_reset"); resuming $(when "$resume_at")"
@@ -543,13 +585,16 @@ new_launch() {
 
 # resume_session <session:id>: a session that hit a limit before it made its run folder.
 resume_session() {
-  local sid top real
-  IFS="$(printf '\t')" read -r sid top < <(waiting entry "$1" || true) || true
+  local sid=${1#session:} esid top real
   case "$sid" in ''|*[!A-Za-z0-9._-]*) say "skipping waiting.json entry $1: no valid session id"; return 2 ;; esac
+  take_sess_lock "$sid" || return 4
+  esid=; top=
+  IFS="$(printf '\t')" read -r esid top < <(waiting entry "$1" || true) || true
+  if [ "$esid" != "$sid" ]; then say "waiting.json entry $1 is gone (resumed elsewhere)"; release_sess_lock; return 0; fi
   real=
   [ -z "$top" ] || [ ! -d "$top" ] || real=$(repo_top "$top") || real=
   if [ -z "$real" ] || [ "$real" != "$(cd "$top" && pwd -P)" ]; then
-    say "skipping waiting.json entry $1: ${top:-its folder} is not a git repository's top folder"; return 2
+    say "skipping waiting.json entry $1: ${top:-its folder} is not a git repository's top folder"; release_sess_lock; return 2
   fi
   new_launch
   sess_key=$1

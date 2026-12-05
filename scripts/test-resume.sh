@@ -179,6 +179,12 @@ for round in 1 2 3; do
 done
 [ "$race_ok" -eq 1 ] && ok "lock: 8 processes taking over one stale lock at once: exactly one gets it (3 rounds)" || bad "takeover race"
 [ -z "$(find "$r" -maxdepth 1 -name '.lock.*')" ] && ok "lock: no private takeover folder is left behind" || bad "takeover leftovers: $(ls -a "$r")"
+# While another process is taking over a stale lock (its .lock.takeover is fresh), a taker
+# gives up with exit 3, "run is already being worked on", not 2.
+mkdir -p "$r/.lock" "$r/.lock.takeover"; printf 'pid=%s\nhost=%s\nstarted=%s\npstart=x\n' "$dead" "$host" "$(date +%s)" > "$r/.lock/owner"
+set +e; out=$("$rs" lock "$r" --pid "$live" 2>&1); code=$?; set -e
+[ "$code" -eq 3 ] && grep -q "run is already being worked on" <<< "$out" && ok "lock: a takeover already in progress gives exit 3 with 'run is already being worked on'" || bad "busy takeover (exit $code): $out"
+rm -rf "$r/.lock" "$r/.lock.takeover"
 
 # ======================= run-state.sh: pick =======================
 runs="$tmp/pick-runs"; mkdir -p "$runs"
@@ -643,9 +649,10 @@ sh -c 'echo $$ > "$STUB_DIR/claude-child.pid"; exec sleep 30' >/dev/null 2>&1
 EOF
 t0=$(date +%s); launch --resume 20261205-termc; t1=$(date +%s)
 cp=$(cat "$STUB_DIR/claude.pid" 2>/dev/null || echo 0)
+ccp=$(cat "$STUB_DIR/claude-child.pid" 2>/dev/null || echo 0); bgpids+=("$ccp")
 [ "$code" -eq 143 ] && [ $((t1 - t0)) -lt 10 ] && [ ! -e "$run/.lock" ] && gone "$cp" \
   && ok "launcher: TERM during a claude call exits within seconds (143), stops claude and releases the lock" || bad "TERM in claude (exit $code, $((t1 - t0)) s): $out"
-kill "$(cat "$STUB_DIR/claude-child.pid" 2>/dev/null || echo 0)" 2>/dev/null || true
+[ "$ccp" != 0 ] && gone "$ccp" && ok "launcher: TERM also stops claude's own child processes (its process group)" || bad "claude child left running: $ccp"
 
 # --- unreadable reset times: needs-owner after 24 hours; permanent limits: needs-owner at once ---
 scenario "$sat_kol" Asia/Kolkata
@@ -666,6 +673,24 @@ sc 1 'ev_init sess-x; ev_result sess-x "You'"'"'re out of extra usage" 1; exit 1
 launch "credits"
 [ "$code" -eq 3 ] && [ "$(calls)" = 1 ] && [ -z "$(sleeps)" ] && grep -q "out of extra usage" <<< "$out" \
   && ok "launcher: out of extra usage (before any run exists) stops at once with exit 3" || bad "out of credits (exit $code, calls $(calls)): $out"
+
+# --- a reset time just past, repeated: at least 120 s between calls, never a tight loop ---
+scenario "$(epoch 2026-12-05T09:40:00Z)" Asia/Kolkata     # 15:10 in Kolkata
+sc 1 'ev_init sess-j; new_run 20261205-justpast; ev_result sess-j "You'"'"'ve hit your session limit · resets 3pm" 1; exit 1'
+sc 2 'ev_init sess-j; ev_result sess-j "You'"'"'ve hit your session limit · resets 3pm" 1; exit 1'
+sc 3 'ev_init sess-j; ev_result sess-j "You'"'"'ve hit your session limit · resets 3pm" 1; exit 1'
+sc 4 'RUN="$HOME/.surrogent/runs/20261205-justpast"; set_state status=done step=summary; ev_result sess-j ok 0'
+launch "just past"
+[ "$code" -eq 0 ] && [ "$(calls)" = 4 ] && [ "$(sleeps)" = "120 120 120" ] \
+  && ok "launcher: a reset just past (3pm read at 3:10pm), repeated, waits 120 s before each retry" || bad "just past (exit $code, calls $(calls), sleeps $(sleeps)): $out"
+
+# --- a monthly spend limit with a readable reset time is waited out like any limit ---
+scenario "$sat_kol" Asia/Kolkata
+sc 1 'ev_init sess-ms; new_run 20261205-monthly; ev_result sess-ms "You'"'"'ve hit your monthly spend limit · your limit resets 3:45pm" 1; exit 1'
+sc 2 'RUN="$HOME/.surrogent/runs/20261205-monthly"; set_state status=done step=summary; ev_result sess-ms ok 0'
+launch "monthly with reset"
+[ "$code" -eq 0 ] && [ "$(calls)" = 2 ] && [ "$(sleeps)" = "$(( 5*3600 + 45*60 + 120 ))" ] \
+  && ok "launcher: a monthly spend limit that says when it resets is waited out, not sent to the owner" || bad "monthly with reset (exit $code, calls $(calls), sleeps $(sleeps)): $out"
 
 # --- SURROGENT_RUN_DIR: --add-dir is its parent and the resume names the run by full path ---
 scenario "$sat_kol" Asia/Kolkata
@@ -713,6 +738,30 @@ node -e 'require("fs").writeFileSync(process.argv[1], JSON.stringify([{run:"",se
 launch --resume-all
 [ "$(calls)" = 1 ] && grep -q "skipping waiting.json entry" <<< "$out" \
   && ok "resume-all: a session entry whose folder is not a repository's top is skipped" || bad "session entry outside (exit $code, calls $(calls)): $out"
+
+# Two --resume-all launchers on one session entry: the session lock lets only one call claude.
+scenario "$sat_kol" Asia/Kolkata
+node -e 'require("fs").writeFileSync(process.argv[1], JSON.stringify([{run:"",sessionId:"sess-two",resetAt:null,resumeAt:1,top:process.argv[2]}]))' "$sur/waiting.json" "$proj"
+sc 1 'ev_init sess-two; i=0; while [ ! -f "$STUB_DIR/go" ] && [ "$i" -lt 150 ]; do sleep 0.1; i=$((i + 1)); done
+new_run 20261205-two; set_state status=done step=summary; ev_result sess-two ok 0'
+( cd "$proj" && PATH="$stub/bin:$PATH" "$launcher" --resume-all > "$tmp/ra-a.out" 2>&1; echo $? > "$tmp/ra-a.code" ) & ra_a=$!
+i=0; while [ "$(calls)" = 0 ] && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+launch --resume-all
+calls_b=$(calls); out_b=$out
+touch "$STUB_DIR/go"; wait "$ra_a" || true
+[ "$calls_b" = 1 ] && [ "$(calls)" = 1 ] && grep -q "being worked on" <<< "$out_b" && [ "$(cat "$tmp/ra-a.code")" = 0 ] \
+  && [ "$("$rs" get "$sur/runs/20261205-two" status)" = 'done' ] && [ "$(field "$(cat "$sur/waiting.json")" 'j.length')" = 0 ] \
+  && [ ! -e "$sur/sessions/sess-two/.lock" ] \
+  && ok "resume-all: two launchers on one session entry: the second finds the session lock held and does not call claude" \
+  || bad "session lock (calls $calls_b then $(calls), a exit $(cat "$tmp/ra-a.code" 2>&1)): $out_b; $(cat "$tmp/ra-a.out")"
+# The launcher that first hit the limit holds the session lock while it sleeps.
+scenario "$sat_kol" Asia/Kolkata
+sc 1 'ev_init sess-h; ev_result sess-h "You'"'"'ve hit your session limit · resets 11am" 1; exit 1'
+echo 'cp "$HOME/.surrogent/sessions/sess-h/.lock/owner" "$STUB_DIR/sess-lock-at-sleep" 2>/dev/null || true' > "$STUB_DIR/sleep-1.sh"
+sc 2 'ev_init sess-h; new_run 20261205-held; set_state status=done step=summary; ev_result sess-h ok 0'
+launch "session lock while sleeping"
+[ "$code" -eq 0 ] && grep -q '^pid=' "$STUB_DIR/sess-lock-at-sleep" 2>/dev/null && [ ! -e "$sur/sessions/sess-h/.lock" ] \
+  && ok "launcher: it holds the session's lock while it waits, and releases it once the run is known" || bad "session lock held (exit $code): $out"
 
 # --- --resume-all exits non-zero when a run ends failed ---
 scenario "$sat_kol" Asia/Kolkata
