@@ -14,6 +14,14 @@
 #   path and by its git toplevel (see run-checks.sh); <state> is $SURROGENT_STATE_DIR,
 #   default ~/.surrogent/state.
 # Only the owner deletes a marker.
+#
+# Commit identity: <run-dir>/identity.json must exist (the output of `surrogent-brain identity`,
+# null for none). When it holds an identity, every commit in <run-dir>/worktree since
+# <run-dir>/base.txt must have that author email and committer email. If one does not, the
+# round fails a gate whatever the grader wrote: round-score.json and the history entry get
+# gatesPassed false, a score of at most 6 and a failed item {"id": "commit-identity", "text",
+# "reason"} naming each wrong commit (the brain's own score is kept in that item, so
+# recording the round again after the commits are fixed restores it).
 set -euo pipefail
 
 if [ $# -ne 2 ] || [ ! -d "$1" ]; then
@@ -26,6 +34,50 @@ brain=${SURROGENT_BRAIN:-$HOME/.surrogent/bin/surrogent-brain}
 score="$run/rounds/$n/round-score.json"
 history="$run/history.json"
 [ -f "$score" ] || { echo "record-round.sh: missing $score" >&2; exit 2; }
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+
+# --- commit identity ---
+idfile="$run/identity.json"
+[ -f "$idfile" ] || { echo "record-round.sh: missing $idfile (write the output of surrogent-brain identity there; null for none)" >&2; exit 2; }
+want=$(node -e '
+  const j = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+  if (j === null) process.exit(0);
+  if (typeof j !== "object" || typeof j.email !== "string" || !j.email.trim()) throw new Error("want {name, email} or null");
+  process.stdout.write(j.email.trim());
+' "$idfile") || { echo "record-round.sh: invalid $idfile" >&2; exit 2; }
+commits=
+if [ -n "$want" ]; then
+  [ -d "$run/worktree" ] && [ -f "$run/base.txt" ] \
+    || { echo "record-round.sh: identity set but no $run/worktree and $run/base.txt to check commits in" >&2; exit 2; }
+  commits=$("$here/safe-git.sh" -C "$run/worktree" log --format='%h %ae %ce' "$(tr -d '[:space:]' < "$run/base.txt")..HEAD") \
+    || { echo "record-round.sh: cannot list the commits since base.txt in $run/worktree" >&2; exit 2; }
+fi
+# shellcheck disable=SC2016  # JavaScript, not shell
+node -e '
+  const fs = require("fs");
+  const [score, want, commits] = process.argv.slice(1);
+  const s = JSON.parse(fs.readFileSync(score, "utf8"));
+  const failed = s.failed ?? [];
+  // A commit-identity item from an earlier recording of this round: restore the brain score.
+  const prev = failed.find(f => f.id === "commit-identity");
+  if (prev && prev.before) { s.score = prev.before.score; s.gatesPassed = prev.before.gatesPassed; }
+  s.failed = failed.filter(f => f.id !== "commit-identity");
+  const wrong = [];
+  for (const line of commits.split("\n").filter(Boolean)) {
+    const [sha, ae, ce] = line.split(" ");
+    const bad = [ae !== want && `author ${ae}`, ce !== want && `committer ${ce}`].filter(Boolean);
+    if (bad.length) wrong.push(`${sha} (${bad.join(", ")})`);
+  }
+  if (wrong.length) {
+    s.failed.push({ id: "commit-identity", pass: false,
+      text: `Every commit since the base has author and committer email ${want}.`,
+      reason: `commits not made as ${want}: ${wrong.join("; ")}; rewrite them through safe-git.sh, which sets the identity (for example reset --soft to base.txt and commit again)`,
+      before: { score: s.score, gatesPassed: s.gatesPassed } });
+    s.gatesPassed = false;
+    s.score = Math.min(s.score, 6);
+  }
+  fs.writeFileSync(score, JSON.stringify(s, null, 2) + "\n");
+' "$score" "$want" "$commits" || exit 2
 
 node -e '
   const fs = require("fs");
@@ -39,7 +91,6 @@ node -e '
   fs.writeFileSync(history, JSON.stringify(kept, null, 2) + "\n");
 ' "$history" "$score" "$n" || exit 2
 
-here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 markers=("$run/needs-owner")
 state=${SURROGENT_STATE_DIR:-$HOME/.surrogent/state}
 key() { printf '%s' "$1" | tr -c 'A-Za-z0-9._' '-'; }

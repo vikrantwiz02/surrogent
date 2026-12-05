@@ -902,6 +902,53 @@ sga=$(PATH="$tmp/fakegit:$PATH" "$scripts/safe-git.sh" -C /r log -p -1 | tr '\n'
 [ "$sga" = "-C /r $sgoff log --no-ext-diff -p -1 " ] \
   && ok "safe-git.sh: log and show never run an external diff" || bad "safe-git log args: $sga"
 
+# --- safe-git.sh: commit identity ---
+# The identity comes from SURROGENT_GIT_NAME/SURROGENT_GIT_EMAIL, from
+# $SURROGENT_RUN_DIR/identity.json, or from <run>/identity.json when git runs in <run>/worktree.
+# It goes last with the other -c settings, and as GIT_AUTHOR_*/GIT_COMMITTER_*, so neither a
+# user -c nor an environment variable can change it.
+sgid="-c user.name=Dev One -c user.email=dev@example.com"
+sga=$(PATH="$tmp/fakegit:$PATH" SURROGENT_GIT_NAME="Dev One" SURROGENT_GIT_EMAIL=dev@example.com \
+  "$scripts/safe-git.sh" -c user.email=x@example.com -C /r commit -m msg | tr '\n' ' ')
+[ "$sga" = "-c user.email=x@example.com -C /r $sgoff $sgid commit --no-verify -m msg " ] \
+  && ok "safe-git.sh identity: SURROGENT_GIT_NAME/EMAIL become -c user.name/user.email, last before the subcommand" \
+  || bad "safe-git identity env args: $sga"
+set +e; out=$(PATH="$tmp/fakegit:$PATH" SURROGENT_GIT_EMAIL=dev@example.com "$scripts/safe-git.sh" -C /r commit -m msg 2>&1); code=$?; set -e
+[ "$code" -eq 2 ] && [[ "$out" == *SURROGENT_GIT_NAME* ]] && ok "safe-git.sh identity: only one of SURROGENT_GIT_NAME/EMAIL exits 2" \
+  || bad "safe-git identity half env (exit $code): $out"
+idrun="$tmp/idrun"; mkdir -p "$idrun"
+printf '{"name":"Dev One","email":"dev@example.com"}\n' > "$idrun/identity.json"
+sga=$(PATH="$tmp/fakegit:$PATH" SURROGENT_RUN_DIR="$idrun" "$scripts/safe-git.sh" -C /r commit -m msg | tr '\n' ' ')
+[ "$sga" = "-C /r $sgoff $sgid commit --no-verify -m msg " ] \
+  && ok "safe-git.sh identity: read from \$SURROGENT_RUN_DIR/identity.json" || bad "safe-git identity run dir args: $sga"
+# A real commit in <run>/worktree, also from a subfolder, with the repo's own config and
+# GIT_AUTHOR_*/GIT_COMMITTER_* set to other values: author and committer are the identity.
+newrepo "$idrun/worktree"; mkdir -p "$idrun/worktree/sub"
+echo 1 > "$idrun/worktree/sub/f.txt"
+(cd "$idrun/worktree/sub" && GIT_AUTHOR_EMAIL=env@example.com GIT_COMMITTER_EMAIL=env@example.com GIT_AUTHOR_NAME=Env \
+  "$scripts/safe-git.sh" add f.txt && GIT_AUTHOR_EMAIL=env@example.com GIT_COMMITTER_EMAIL=env@example.com GIT_AUTHOR_NAME=Env \
+  "$scripts/safe-git.sh" commit -qm sub) >/dev/null 2>&1 || true
+echo 2 > "$idrun/worktree/a.txt"
+GIT_COMMITTER_NAME=Env "$scripts/safe-git.sh" -c user.email=x@example.com -C "$idrun/worktree" commit -qam top >/dev/null 2>&1 || true
+ids=$(git -C "$idrun/worktree" log -2 --format='%an|%ae|%cn|%ce' | sort -u)
+[ "$(git -C "$idrun/worktree" rev-list --count HEAD)" = 3 ] && [ "$ids" = "Dev One|dev@example.com|Dev One|dev@example.com" ] \
+  && ok "safe-git.sh identity: commits in <run>/worktree (and a subfolder) use <run>/identity.json over repo config and GIT_* env" \
+  || bad "safe-git identity worktree commits: $ids ($(git -C "$idrun/worktree" rev-list --count HEAD) commits)"
+echo null > "$idrun/identity.json"; echo 3 > "$idrun/worktree/a.txt"
+"$scripts/safe-git.sh" -C "$idrun/worktree" commit -qam none >/dev/null 2>&1 || true
+[ "$(git -C "$idrun/worktree" log -1 --format='%ae|%ce')" = "t@example.com|t@example.com" ] \
+  && ok "safe-git.sh identity: identity.json null leaves the repo's own git config" \
+  || bad "safe-git identity null: $(git -C "$idrun/worktree" log -1 --format='%ae|%ce')"
+printf '{"name":"Dev One"}\n' > "$idrun/identity.json"; echo 4 > "$idrun/worktree/a.txt"; h0=$(git -C "$idrun/worktree" rev-parse HEAD)
+set +e; out=$("$scripts/safe-git.sh" -C "$idrun/worktree" commit -qam bad 2>&1); code=$?; set -e
+[ "$code" -eq 2 ] && [ "$(git -C "$idrun/worktree" rev-parse HEAD)" = "$h0" ] && [[ "$out" == *identity.json* ]] \
+  && ok "safe-git.sh identity: a malformed identity.json exits 2 and commits nothing" || bad "safe-git identity malformed (exit $code): $out"
+printf '{"name":"Dev One","email":"dev@example.com"}\n' > "$idrun/identity.json"
+set +e; out=$(SURROGENT_GIT_NAME="Dev One" SURROGENT_GIT_EMAIL=other@example.com "$scripts/safe-git.sh" -C "$idrun/worktree" commit -qam conflict 2>&1); code=$?; set -e
+[ "$code" -eq 2 ] && [ "$(git -C "$idrun/worktree" rev-parse HEAD)" = "$h0" ] && [[ "$out" == *other@example.com* ]] \
+  && ok "safe-git.sh identity: env and identity.json that disagree exit 2 and commit nothing" || bad "safe-git identity conflict (exit $code): $out"
+git -C "$idrun/worktree" checkout -q -- a.txt
+
 # --- process group: nothing a check starts outlives run-checks.sh ---
 # The check leaves two background sleeps (one ignoring TERM) and exits. Both must be gone
 # when run-checks.sh returns, and when run-checks.sh itself is stopped with TERM.
@@ -1217,7 +1264,7 @@ brain="$tmp/brain"
 printf '#!/bin/sh\nexec node %q "$@"\n' "$cli" > "$brain"; chmod +x "$brain"
 export SURROGENT_BRAIN="$brain"
 run="$tmp/run"
-score() { mkdir -p "$run/rounds/$1"; printf '{"score":%s,"gatesPassed":%s,"failed":[],"missing":[]}\n' "$2" "$3" > "$run/rounds/$1/round-score.json"; }
+score() { mkdir -p "$run/rounds/$1"; [ -e "$run/identity.json" ] || echo null > "$run/identity.json"; printf '{"score":%s,"gatesPassed":%s,"failed":[],"missing":[]}\n' "$2" "$3" > "$run/rounds/$1/round-score.json"; }
 decision() { field "$(cat "$run/history.json")" "j[j.length-1].decision.action + '/' + j[j.length-1].decision.reason"; }
 
 score 1 4 false
@@ -1242,14 +1289,14 @@ set +e; "$scripts/record-round.sh" "$run" 3 >/dev/null; code=$?; set -e
 
 # No test command: the checks-pass gate fails with that reason, and the run stops for the
 # owner after the first round instead of looping to a plateau.
-rm -rf "$run"; mkdir -p "$run/rounds/1"
+rm -rf "$run"; mkdir -p "$run/rounds/1"; echo null > "$run/identity.json"
 printf '{"score":6,"gatesPassed":false,"failed":[{"id":"checks-pass","pass":false,"reason":"no test command"}],"missing":[]}\n' \
   > "$run/rounds/1/round-score.json"
 set +e; out=$("$scripts/record-round.sh" "$run" 1); code=$?; set -e
 [ "$code" -eq 1 ] && [ "$(decision)" = "stop/needs-owner" ] && ok "record-round: no test command stops at once (needs owner)" \
   || bad "record-round no test command (exit $code): $out"
 
-rm -rf "$run"; mkdir -p "$run/rounds/1"
+rm -rf "$run"; mkdir -p "$run/rounds/1"; echo null > "$run/identity.json"
 printf '{"score":6,"gatesPassed":false,"failed":[{"id":"checks-pass","pass":false,"reason":"checks changed git hooks — needs owner"}],"missing":[]}\n' \
   > "$run/rounds/1/round-score.json"
 set +e; out=$("$scripts/record-round.sh" "$run" 1); code=$?; set -e
@@ -1257,7 +1304,7 @@ set +e; out=$("$scripts/record-round.sh" "$run" 1); code=$?; set -e
   || bad "record-round changed hooks (exit $code): $out"
 
 # A needs-owner marker forces the stop whatever the grader wrote, even after a 10.
-rm -rf "$run"; mkdir -p "$run/rounds/1"
+rm -rf "$run"; mkdir -p "$run/rounds/1"; echo null > "$run/identity.json"
 printf '{"score":6,"gatesPassed":false,"failed":[{"id":"checks-pass","pass":false,"reason":"lint fails"}],"missing":[]}\n' \
   > "$run/rounds/1/round-score.json"
 echo "checks changed git hooks — needs owner" > "$run/needs-owner"
@@ -1279,6 +1326,52 @@ set +e; out=$("$scripts/record-round.sh" "$run" 1 2>/dev/null); code=$?; set -e
 
 set +e; out=$("$scripts/record-round.sh" "$run" 9 2>&1); code=$?; set -e
 [ "$code" -eq 2 ] && ok "record-round: missing round-score exits 2" || bad "record-round missing (exit $code): $out"
+
+# Commit identity: with identity.json set, every commit since base.txt in <run>/worktree must
+# have that author and committer email, or the round fails a gate (commit-identity) whatever
+# the grader wrote. identity.json must exist (null for none). A new run folder: the
+# state-folder marker above is keyed by the old <run>/worktree.
+run="$tmp/run-identity"; score 1 10 true; rm "$run/identity.json"
+set +e; out=$("$scripts/record-round.sh" "$run" 1 2>&1); code=$?; set -e
+[ "$code" -eq 2 ] && [[ "$out" == *identity.json* ]] && ok "record-round: a missing identity.json exits 2" \
+  || bad "record-round missing identity (exit $code): $out"
+printf '{"name":"Dev One","email":"dev@example.com"}\n' > "$run/identity.json"
+set +e; out=$("$scripts/record-round.sh" "$run" 1 2>&1); code=$?; set -e
+[ "$code" -eq 2 ] && [[ "$out" == *worktree* ]] && ok "record-round: an identity without <run>/worktree and base.txt to check exits 2" \
+  || bad "record-round identity without worktree (exit $code): $out"
+newrepo "$run/worktree"; git -C "$run/worktree" rev-parse HEAD > "$run/base.txt"   # base commit by t@example.com: not checked
+echo 1 > "$run/worktree/a.txt"; "$scripts/safe-git.sh" -C "$run/worktree" commit -qam one >/dev/null
+set +e; out=$("$scripts/record-round.sh" "$run" 1); code=$?; set -e
+[ "$code" -eq 0 ] && [ "$(decision)" = "finish/ten" ] && ok "record-round: commits with the identity's email finish" \
+  || bad "record-round identity match (exit $code): $out"
+good=$(git -C "$run/worktree" rev-parse HEAD)
+echo 2 > "$run/worktree/a.txt"; git -C "$run/worktree" commit -qam two   # the repo's own t@example.com
+set +e; out=$("$scripts/record-round.sh" "$run" 1 2>/dev/null); code=$?; set -e
+rs=$(cat "$run/rounds/1/round-score.json")
+[ "$code" -eq 1 ] && [ "$(decision)" != "finish/ten" ] && [ "$(field "$rs" j.gatesPassed)" = false ] \
+  && [ "$(field "$rs" 'j.score <= 6')" = true ] \
+  && [ "$(field "$rs" 'j.failed.filter(f=>f.id==="commit-identity").length')" = 1 ] \
+  && [ "$(field "$rs" 'j.failed.find(f=>f.id==="commit-identity").reason.includes("t@example.com")')" = true ] \
+  && [ "$(field "$(cat "$run/history.json")" 'j[j.length-1].gatesPassed')" = false ] \
+  && ok "record-round: a commit with another author email fails the commit-identity gate, even after a 10" \
+  || bad "record-round identity mismatch (exit $code): $out; $rs"
+# Committer only: the author is right, the committer is not.
+git -C "$run/worktree" reset -q --hard "$good"; echo 3 > "$run/worktree/a.txt"
+git -C "$run/worktree" -c user.email=dev@example.com -c user.name="Dev One" add a.txt
+GIT_AUTHOR_NAME="Dev One" GIT_AUTHOR_EMAIL=dev@example.com git -C "$run/worktree" commit -qm three
+set +e; out=$("$scripts/record-round.sh" "$run" 1 2>/dev/null); code=$?; set -e
+rs=$(cat "$run/rounds/1/round-score.json")
+[ "$code" -eq 1 ] && [ "$(field "$rs" 'j.failed.filter(f=>f.id==="commit-identity").length')" = 1 ] \
+  && [ "$(field "$rs" 'j.failed.find(f=>f.id==="commit-identity").reason.includes("committer t@example.com")')" = true ] \
+  && ok "record-round: a commit with the right author but another committer email fails too (recorded once on re-record)" \
+  || bad "record-round identity committer (exit $code): $out; $rs"
+# Fixed and recorded again: the brain's own score comes back.
+git -C "$run/worktree" reset -q --hard "$good"
+set +e; out=$("$scripts/record-round.sh" "$run" 1); code=$?; set -e
+rs=$(cat "$run/rounds/1/round-score.json")
+[ "$code" -eq 0 ] && [ "$(decision)" = "finish/ten" ] && [ "$(field "$rs" 'j.score === 10 && j.gatesPassed && j.failed.length === 0')" = true ] \
+  && ok "record-round: once the commits are fixed, re-recording restores the round's own score" \
+  || bad "record-round identity restore (exit $code): $out; $rs"
 
 echo "$pass passed, $failn failed"
 [ "$failn" -eq 0 ]
