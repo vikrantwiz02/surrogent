@@ -249,6 +249,11 @@ export async function runTask(task: BacktestTask, opts: RunOptions): Promise<Run
   try { rounds = await roundCommits(snapshot); } catch (e) {
     broken = { broken: true, brokenReason: `could not read the snapshot's commits: ${(e as Error).message.split('\n')[0]}` };
   }
+  // Rounds were committed but the run folder is empty: the skill kept its files somewhere else,
+  // so no layer and no finish can be read. Not an attempt we can score.
+  if (!broken && rounds.shas.length > 0 && readdirSync(runDir).length === 0) {
+    broken = { broken: true, brokenReason: 'the skill committed rounds but wrote nothing to SURROGENT_RUN_DIR' };
+  }
   // A run where claude failed (auth, a bad flag, a crash) is not an attempt at the task: it is
   // kept with its cost but excluded from every rate, never scored as unsolved.
   const why = claudeFailure(transcript, exitCode);

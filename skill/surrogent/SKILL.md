@@ -27,7 +27,7 @@ You are the orchestrator. Subagents plan, work, grade and review. You run the st
 
 ## Run folder
 
-`RUN` is `$SURROGENT_RUN_DIR` when that is set, else `~/.surrogent/runs/<YYYYMMDD-HHMMSS>-<slug>`.
+`RUN` is `$SURROGENT_RUN_DIR` when that is set, else `~/.surrogent/runs/<YYYYMMDD-HHMMSS>-<slug>`. Never choose it yourself: `run-state.sh new` decides it (step 1.2).
 
 | File | Written in | Content |
 |---|---|---|
@@ -90,7 +90,7 @@ Resume when the owner runs `/surrogent resume` or `/surrogent resume <run>`, or 
 ### 1. Start the run
 
 1. Make a slug of 3 to 6 words from the task: lowercase, `a-z`, `0-9` and `-`, at most 40 characters.
-2. Set `RUN` (see above; the timestamp is `date +%Y%m%d-%H%M%S`), run `mkdir -p "$RUN/rounds" "$RUN/proposals"`, and use its absolute path from now on. Take the run's lock: `RS lock "$RUN" --pid LOCKPID` (see "Saving progress and resuming").
+2. Create the run folder: `"<SKILL_DIR>/scripts/run-state.sh" new <slug>`. It prints the folder's absolute path (`$SURROGENT_RUN_DIR` when that is set) after creating it with `rounds/` and `proposals/`. That printed path is `RUN`: write it out literally in every later command, and never keep it, or any other value, in a file outside the run folder (such as `/tmp`), where another run could overwrite it. Take the run's lock: `RS lock "$RUN" --pid LOCKPID` (see "Saving progress and resuming").
 3. Find the context. `TOP=$("<SKILL_DIR>/scripts/safe-git.sh" rev-parse --show-toplevel)`; if this fails, stop and tell the owner Surrogent needs a git repository. `FOLDER=$(pwd)`. `REPO=$({ printenv SURROGENT_REPO || "<SKILL_DIR>/scripts/safe-git.sh" remote get-url origin 2>/dev/null; } | sed -E 's#\.git$##; s#/$##; s#^.*[:/]([^/:]+/[^/:]+)$#\1#')`: the environment variable `SURROGENT_REPO` (`owner/name` or a repository URL) when it is set, which the backtest uses because its snapshots have no remote; otherwise the origin remote. It is empty when neither exists. Then `RS set "$RUN" status=running round=0 top="<TOP>"`, adding `repo=<REPO>` when REPO is not empty.
 4. Programs. If the task names a program, add `--use <profile>` for it:
 

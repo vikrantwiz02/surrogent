@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync, chmodSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync, chmodSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -162,6 +162,16 @@ describe('broken runs', () => {
     const { judgeRun } = await import('../src/run.js');
     const j = await judgeRun(task, r, { cacheDir: join(tmp, 'cache'), outDir: join(tmp, 'outbk') });
     expect(j.broken).toBe(true);
+  });
+  it('rounds committed but nothing written to SURROGENT_RUN_DIR is broken, not unfinished', async () => {
+    const elsewhere: ClaudeRunner = async (call) => {
+      const r = await stub()(call);
+      for (const f of readdirSync(call.env.SURROGENT_RUN_DIR!)) rmSync(join(call.env.SURROGENT_RUN_DIR!, f), { recursive: true, force: true });
+      return r;
+    };
+    const r = await runTask(task, { cacheDir: join(tmp, 'cache'), outDir: join(tmp, 'outbr'), runner: elsewhere });
+    expect(r).toMatchObject({ broken: true, costUsd: 1.25 });
+    expect(r.brokenReason).toMatch(/SURROGENT_RUN_DIR/);
   });
   it('judging failure marks the run broken, cost kept', async () => {
     const { judgeRun } = await import('../src/run.js');

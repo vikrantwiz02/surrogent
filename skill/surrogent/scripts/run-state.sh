@@ -7,6 +7,12 @@
 #   run-state.sh pick <runs-dir> [--top <dir>] [--repo <owner/name>]
 #                                                  unfinished runs of a repository, newest first
 #   run-state.sh resume <run-dir>                  get a run ready to go on; print its next step
+#   run-state.sh new <slug>                        make the run folder and print its path
+#
+# new prints SURROGENT_RUN_DIR when it is set (it must be absolute), else
+# ~/.surrogent/runs/<YYYYMMDD-HHMMSS>-<slug>, after creating it with rounds/ and proposals/. The
+# folder is decided here, not by the orchestrator, so a harness or launcher that names the run
+# folder always gets it used. A slug outside a-z, 0-9 and - (1 to 40 characters) exits 2.
 #
 # state.json is {"step", "round", "status", "createdAt", "updatedAt"} plus, when known, "sessionId",
 # "resetAt", "head", "top", "repo" and "outcome":
@@ -60,7 +66,22 @@ set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 die() { echo "run-state.sh: $*" >&2; exit 2; }
-usage() { sed -n '2,9p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '2,10p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+
+do_new() {
+  [ $# -eq 1 ] || usage
+  local slug=$1 run
+  [[ "$slug" =~ ^[a-z0-9-]{1,40}$ ]] || die "bad slug (a-z, 0-9 and -, at most 40 characters): $slug"
+  if [ -n "${SURROGENT_RUN_DIR:-}" ]; then
+    case "$SURROGENT_RUN_DIR" in /*) run=$SURROGENT_RUN_DIR ;; *) die "SURROGENT_RUN_DIR is not an absolute path: $SURROGENT_RUN_DIR" ;; esac
+  else
+    run="$HOME/.surrogent/runs/$(date +%Y%m%d-%H%M%S)-$slug"
+  fi
+  mkdir -p "$run/rounds" "$run/proposals" || die "cannot create $run"
+  (cd "$run" && pwd -P)
+}
+
+if [ "${1:-}" = new ]; then shift; do_new "$@"; exit 0; fi
 
 [ $# -ge 2 ] || usage
 cmd=$1; run=$2; shift 2
