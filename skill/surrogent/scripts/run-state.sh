@@ -8,7 +8,7 @@
 #                                                  unfinished runs of a repository, newest first
 #   run-state.sh resume <run-dir>                  get a run ready to go on; print its next step
 #
-# state.json is {"step", "round", "status", "updatedAt"} plus, when known, "sessionId",
+# state.json is {"step", "round", "status", "createdAt", "updatedAt"} plus, when known, "sessionId",
 # "resetAt", "head", "top", "repo" and "outcome":
 #   status    running | waiting-limit | needs-owner | done | failed
 #   step      the SKILL.md stage just completed: plan, checklist, worktree, round-<n>-worker,
@@ -19,9 +19,14 @@
 #   top       the repository the run works on; repo: its owner/name, if any
 #   sessionId the claude session (the launcher saves it); resetAt: when a usage limit resets
 #   outcome   a short line saying how the run ended
-# set merges into the file: an empty value removes the field, updatedAt is set each time, and
-# an unknown key or a bad value exits 2 with the file unchanged. The new file is written to a
-# temp file in the run folder and moved over state.json, so a reader never sees half of it.
+# set merges into the file: an empty value removes the field, updatedAt is set each time,
+# createdAt by the set that creates the file (never by hand), and an unknown key or a bad
+# value exits 2 with the file unchanged. The new file is written to a temp file in the run
+# folder and moved over state.json, so a reader never sees half of it.
+# The set that creates state.json also writes the run folder's real path into the file named
+# by SURROGENT_LAUNCH_FILE, when that variable is set and the file exists and is empty: the
+# unattended launcher (surrogent-run) learns this way which run the session it started is
+# working on. The file is never created here and never overwritten.
 # get prints the value and exits 0, or prints nothing and exits 1 when the field (or the
 # file) is not there; a malformed state.json exits 2.
 #
@@ -59,7 +64,8 @@ js() { local code=$1; shift; node -e "$code" "$state" "$@"; }
 
 do_set() {
   [ $# -ge 1 ] || usage
-  local tmpf="$run/.state.json.tmp.$$"
+  local tmpf="$run/.state.json.tmp.$$" fresh='' lf=${SURROGENT_LAUNCH_FILE:-}
+  [ -e "$state" ] || fresh=1
   trap 'rm -f "$tmpf"' EXIT
   # shellcheck disable=SC2016  # JavaScript, not shell
   js '
@@ -92,10 +98,15 @@ do_set() {
       s[k] = k === "round" ? Number(v) : v;
     }
     s.updatedAt = new Date().toISOString();
+    if (!fs.existsSync(file)) s.createdAt = s.updatedAt;
     fs.writeFileSync(out, JSON.stringify(s, null, 2) + "\n");
   ' "$tmpf" "$@"
   mv -f "$tmpf" "$state"
   trap - EXIT
+  # Once, into an existing empty file that is not a symlink.
+  if [ -n "$fresh" ] && [ -n "$lf" ] && [ -f "$lf" ] && [ ! -L "$lf" ] && [ ! -s "$lf" ]; then
+    printf '%s\n' "$(cd "$run" && pwd -P)" >> "$lf"
+  fi
 }
 
 do_get() {

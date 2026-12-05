@@ -63,7 +63,7 @@ A run can stop at any point: a usage limit, a crash, a closed terminal. It saves
 
 - **State.** `RS` means `"<SKILL_DIR>/scripts/run-state.sh"`; write it out literally wherever a command says RS. After each step below completes, save it with `RS set "$RUN" step=<step> …`, exactly where the step says so: `plan` (steps 1 to 3 done), `checklist` (step 4), `worktree` (the worktree exists), `round-<n>-worker` (step 5 done for round n), `verify` and `final-check` (steps 7.2 and 7.4), `round-<n>-graded` (written by `record-round.sh` in step 8: the round is recorded), `summary` (`summary.md` written). `status` is `running` while the run works, and at its end `done`, `needs-owner` or `failed`; the launcher sets `waiting-limit` while it waits for a usage limit to reset. Never write `state.json` any other way.
 - **Lock.** `LOCKPID` means `"${SURROGENT_LOCK_PID:-$PPID}"`, written literally: the launcher's pid when it started this session, else this Claude Code session's (the parent of the shell each Bash call runs in). Take the lock when a run starts (step 1.2) or resumes: `RS lock "$RUN" --pid LOCKPID`. Exit 3 means `run is already being worked on`: tell the owner and end without changing anything. A stale lock (its process is gone, or it is another host's and older than 6 hours) is taken over with a note. When the run ends (after step 9, or a stop under the ground rules), release it with `RS unlock "$RUN" --pid LOCKPID`, unless `SURROGENT_LOCK_PID` is set (the launcher releases it).
-- **Run folder line.** Right after creating the run folder, print `SURROGENT_RUN=<RUN>` on a line of its own (step 1.2); the launcher reads the run folder from it.
+- **Launcher.** The first `RS set` of a new run (step 1.3) creates its `state.json`; under the launcher it also tells the launcher which run this session works on (through the file named by `SURROGENT_LAUNCH_FILE`). Run it from the Bash tool like every RS command, and never write to that file yourself.
 
 ### Resume
 
@@ -87,7 +87,7 @@ Resume when the owner runs `/surrogent resume` or `/surrogent resume <run>`, or 
 ### 1. Start the run
 
 1. Make a slug of 3 to 6 words from the task: lowercase, `a-z`, `0-9` and `-`, at most 40 characters.
-2. Set `RUN` (see above; the timestamp is `date +%Y%m%d-%H%M%S`), run `mkdir -p "$RUN/rounds" "$RUN/proposals" && echo "SURROGENT_RUN=$RUN"`, and use its absolute path from now on. Take the run's lock: `RS lock "$RUN" --pid LOCKPID` (see "Saving progress and resuming").
+2. Set `RUN` (see above; the timestamp is `date +%Y%m%d-%H%M%S`), run `mkdir -p "$RUN/rounds" "$RUN/proposals"`, and use its absolute path from now on. Take the run's lock: `RS lock "$RUN" --pid LOCKPID` (see "Saving progress and resuming").
 3. Find the context. `TOP=$("<SKILL_DIR>/scripts/safe-git.sh" rev-parse --show-toplevel)`; if this fails, stop and tell the owner Surrogent needs a git repository. `FOLDER=$(pwd)`. `REPO=$({ printenv SURROGENT_REPO || "<SKILL_DIR>/scripts/safe-git.sh" remote get-url origin 2>/dev/null; } | sed -E 's#\.git$##; s#/$##; s#^.*[:/]([^/:]+/[^/:]+)$#\1#')`: the environment variable `SURROGENT_REPO` (`owner/name` or a repository URL) when it is set, which the backtest uses because its snapshots have no remote; otherwise the origin remote. It is empty when neither exists. Then `RS set "$RUN" status=running round=0 top="<TOP>"`, adding `repo=<REPO>` when REPO is not empty.
 4. Programs. If the task names a program, add `--use <profile>` for it:
 

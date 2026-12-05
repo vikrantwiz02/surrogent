@@ -38,7 +38,7 @@ iso() { node -e 'process.stdout.write(new Date(process.argv[1]).toISOString())' 
 epoch() { node -e 'process.stdout.write(String(Date.parse(process.argv[1]) / 1000))' "$1"; }
 
 # Nothing from the tester's environment that the launcher reads.
-unset SURROGENT_RUN_DIR SURROGENT_LOCK_PID SURROGENT_UNATTENDED SURROGENT_CHECKS_APPROVED SURROGENT_NOW \
+unset SURROGENT_RUN_DIR SURROGENT_LOCK_PID SURROGENT_UNATTENDED SURROGENT_CHECKS_APPROVED SURROGENT_NOW SURROGENT_LAUNCH_FILE \
   SURROGENT_SLEEP_CMD CLAUDE_CODE_RETRY_WATCHDOG CLAUDE_CODE_RETRY_WATCHDOG_MAX_USAGE_LIMIT_WAIT_MS
 export HOME="$tmp/home"; mkdir -p "$HOME"
 export TMPDIR="$tmp/scratch"; mkdir -p "$TMPDIR"
@@ -62,6 +62,30 @@ set +e; out=$("$rs" get "$r" sessionId 2>&1); code=$?; set -e
 "$rs" set "$r" sessionId=
 set +e; "$rs" get "$r" sessionId >/dev/null 2>&1; code=$?; set -e
 [ "$code" -eq 1 ] && ok "run-state: an empty value removes the field" || bad "remove field (exit $code): $(cat "$r/state.json")"
+
+created=$(field "$(cat "$r/state.json")" j.createdAt)
+[ "$(field "$(cat "$r/state.json")" '!isNaN(Date.parse(j.createdAt))')" = true ] && ok "run-state: the first set records createdAt" || bad "createdAt: $(cat "$r/state.json")"
+"$rs" set "$r" step=checklist
+[ "$(field "$(cat "$r/state.json")" j.createdAt)" = "$created" ] && ok "run-state: later sets keep createdAt" || bad "createdAt kept: $(cat "$r/state.json")"
+"$rs" set "$r" step=plan
+
+# The launch file: the first set of a new run writes the run's real path into an empty
+# SURROGENT_LAUNCH_FILE, once; it never creates the file or overwrites a non-empty one.
+lf="$tmp/launch-file"; : > "$lf"
+r2="$tmp/rs-launch"; mkdir -p "$r2"
+SURROGENT_LAUNCH_FILE="$lf" "$rs" set "$r2" status=running step=plan
+[ "$(cat "$lf")" = "$(cd "$r2" && pwd -P)" ] && ok "run-state: a new run writes its real path into an empty SURROGENT_LAUNCH_FILE" || bad "launch file: $(cat "$lf")"
+r3="$tmp/rs-launch-2"; mkdir -p "$r3"
+SURROGENT_LAUNCH_FILE="$lf" "$rs" set "$r3" status=running step=plan
+[ "$(cat "$lf")" = "$(cd "$r2" && pwd -P)" ] && ok "run-state: a launch file that already names a run is never overwritten" || bad "overwrite: $(cat "$lf")"
+: > "$lf"
+SURROGENT_LAUNCH_FILE="$lf" "$rs" set "$r3" step=checklist
+[ ! -s "$lf" ] && ok "run-state: only the set that creates state.json writes the launch file" || bad "later set wrote: $(cat "$lf")"
+r4="$tmp/rs-launch-3"; mkdir -p "$r4"
+SURROGENT_LAUNCH_FILE="$tmp/no-such-launch-file" "$rs" set "$r4" status=running step=plan
+[ ! -e "$tmp/no-such-launch-file" ] && ok "run-state: a missing launch file is not created" || bad "launch file created"
+set +e; out=$("$rs" set "$r4" createdAt=2020-01-01T00:00:00Z 2>&1); code=$?; set -e
+[ "$code" -eq 2 ] && ok "run-state: createdAt cannot be set by hand" || bad "createdAt settable (exit $code): $out"
 
 for badarg in status=sleeping step=coffee round=two nosuchkey=1 head=xyz noequals; do
   before=$(cat "$r/state.json")
@@ -211,11 +235,16 @@ cat > "$stub/bin/claude" <<'EOF'
 d=$STUB_DIR
 n=$(( $(cat "$d/count" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$d/count"
 { echo "--- call $n"; echo "cwd=$PWD"
-  for v in SURROGENT_UNATTENDED SURROGENT_CHECKS_APPROVED CLAUDE_CODE_RETRY_WATCHDOG CLAUDE_CODE_RETRY_WATCHDOG_MAX_USAGE_LIMIT_WAIT_MS SURROGENT_LOCK_PID; do
+  for v in SURROGENT_UNATTENDED SURROGENT_CHECKS_APPROVED CLAUDE_CODE_RETRY_WATCHDOG CLAUDE_CODE_RETRY_WATCHDOG_MAX_USAGE_LIMIT_WAIT_MS SURROGENT_LOCK_PID SURROGENT_LAUNCH_FILE; do
     echo "$v=${!v-}"; done
+  if [ -n "${SURROGENT_LAUNCH_FILE:-}" ]; then
+    echo "launch-dir-mode=$(stat -f %Lp "$(dirname "$SURROGENT_LAUNCH_FILE")")"
+    echo "launch-file-before=$(cat "$SURROGENT_LAUNCH_FILE" 2>/dev/null)"; fi
   for a in "$@"; do echo "arg=$a"; done; } >> "$d/argv.log"
-if [ -f "$d/$n.sh" ]; then . "$d/$n.sh"; fi
-exit 0
+# The scenario runs in a subshell so that its exit still lets the stub log the launch file.
+st=0; if [ -f "$d/$n.sh" ]; then ( . "$d/$n.sh" ) || st=$?; fi
+[ -z "${SURROGENT_LAUNCH_FILE:-}" ] || echo "launch-file-after=$(cat "$SURROGENT_LAUNCH_FILE" 2>/dev/null)" >> "$d/argv.log"
+exit "$st"
 EOF
 chmod +x "$stub/bin/claude"
 # Fake sleep: logs the seconds, keeps a copy of waiting.json, and moves the fake clock on.
@@ -250,11 +279,11 @@ ev_init() { printf '{"type":"system","subtype":"init","session_id":"%s","cwd":"%
 ev_tool() { node -e 'console.log(JSON.stringify({type:"user",message:{content:[{type:"tool_result",content:process.argv[1]}]}}))' "$1"; }
 ev_retry() { printf '{"type":"system","subtype":"api_retry","attempt":1,"max_retries":10,"retry_delay_ms":1000,"error_status":429,"error":"rate_limit","session_id":"%s"}\n' "$1"; }
 ev_result() { node -e 'console.log(JSON.stringify({type:"result",subtype:process.argv[3]==="1"?"error_during_execution":"success",is_error:process.argv[3]==="1",result:process.argv[2],session_id:process.argv[1]}))' "$1" "$2" "$3"; }
-# new_run <name>: the skill's step 1: makes the run folder, saves its state, prints the line.
+# new_run <name>: the skill's step 1: makes the run folder, locks it and saves its first state
+# (run-state.sh, inheriting claude's environment, writes the run into the launch file).
 new_run() { RUN="$HOME/.surrogent/runs/$1"; mkdir -p "$RUN/rounds"
   "$SCRIPTS/run-state.sh" lock "$RUN" --pid "$SURROGENT_LOCK_PID" || exit 9
-  "$SCRIPTS/run-state.sh" set "$RUN" status=running step=plan round=0 top="$PWD"
-  ev_tool "SURROGENT_RUN=$RUN"; }
+  "$SCRIPTS/run-state.sh" set "$RUN" status=running step=plan round=0 top="$PWD"; }
 set_state() { "$SCRIPTS/run-state.sh" set "$RUN" "$@"; }
 EOF
 export SCRIPTS="$scripts"
@@ -300,10 +329,17 @@ grep -qF "fix the failing test" <<< "$(callargs 1)" && ! grep -qxF -- "--resume"
   && [ "$(callenv 1 CLAUDE_CODE_RETRY_WATCHDOG)" = 1 ] && [ "$(callenv 1 CLAUDE_CODE_RETRY_WATCHDOG_MAX_USAGE_LIMIT_WAIT_MS)" = 21600000 ] \
   && ok "launcher: SURROGENT_UNATTENDED, SURROGENT_CHECKS_APPROVED and the retry watchdog with a 6 h cap are set" || bad "env: $(cat "$STUB_DIR/argv.log")"
 [ "$(awk '/^cwd=/{print; exit}' "$STUB_DIR/argv.log")" = "cwd=$proj" ] && ok "launcher: claude runs in the repository" || bad "cwd: $(grep cwd= "$STUB_DIR/argv.log")"
+lf1=$(callenv 1 SURROGENT_LAUNCH_FILE)
+[ -n "$lf1" ] && [ "$(callenv 1 launch-dir-mode)" = 700 ] && [ -z "$(callenv 1 launch-file-before)" ] && [ -z "$(callenv 2 SURROGENT_LAUNCH_FILE)" ] \
+  && ok "launcher: a new run's first call gets an empty SURROGENT_LAUNCH_FILE in a mode-700 folder; the resume does not" || bad "launch file env: $(cat "$STUB_DIR/argv.log")"
+[ "$(callenv 1 launch-file-after)" = "$run" ] && ok "launcher: run-state.sh, run from inside claude, inherited the variable and wrote the run into the launch file" || bad "launch file after: $(callenv 1 launch-file-after)"
+[ ! -e "$lf1" ] && [ ! -e "$(dirname "$lf1")" ] && ok "launcher: the launch file and its folder are removed when the launcher ends" || bad "launch file left: $lf1"
 [ "$("$rs" get "$run" sessionId)" = sess-1 ] && ok "launcher: the session id is saved in state.json" || bad "sessionId: $(cat "$run/state.json")"
 [ "$(field "$(cat "$sur/waiting.json")" 'j.length')" = 0 ] && [ ! -e "$run/.lock" ] \
   && ok "launcher: when done, the run leaves waiting.json and its lock is released" || bad "after done: $(cat "$sur/waiting.json"); lock $(ls -a "$run")"
 grep -q "done" <<< "$out" && ok "launcher: it prints the outcome" || bad "outcome: $out"
+[ -z "$(find "$TMPDIR" -maxdepth 1 -name 'surrogent-run.*' 2>/dev/null)" ] && ok "launcher: its temp folder is removed when it exits" \
+  || bad "launcher temp left: $(find "$TMPDIR" -maxdepth 1 -name 'surrogent-run.*')"
 
 # --- weekly limit with a weekday: the next such weekday at that time, in the local time zone ---
 scenario "$(epoch 2026-12-05T15:00:00Z)" America/New_York  # Sat 5 Dec 2026, 10:00 in New York
@@ -418,6 +454,93 @@ launch --resume-all
   && ok "resume-all: both runs end done and waiting.json is empty" || bad "resume-all end: $(cat "$sur/waiting.json")"
 launch --resume-all
 [ "$code" -eq 0 ] && [ "$(calls)" = 2 ] && ok "resume-all: with nothing waiting it exits at once" || bad "resume-all empty (exit $code): $out"
+
+# --- the run folder must be one of this repository's runs in ~/.surrogent/runs ---
+# A folder that looks like a run (it has a state.json for this repository) but lies elsewhere.
+outside="$tmp/outside-run"; mkdir -p "$outside"; "$rs" set "$outside" status=running step=plan top="$proj"
+cp "$outside/state.json" "$tmp/outside-before.json"
+# untouched <folder> <copy of its state.json from before>: no change, no lock, no launcher logs.
+untouched() { cmp -s "$1/state.json" "$2" && [ ! -e "$1/.lock" ] && [ ! -e "$1/launcher" ]; }
+reject_case() { # reject_case <what> <path written into the launch file> <folder to check> <copy of its state before>
+  scenario "$sat_kol" Asia/Kolkata
+  mkdir -p "$sur/runs"
+  [ -z "${setup:-}" ] || eval "$setup"
+  sc 1 "ev_init sess-x; printf '%s\\n' '$2' > \"\$SURROGENT_LAUNCH_FILE\"; ev_result sess-x ok 0"
+  launch "planted"
+  if [ "$code" -eq 2 ] && grep -q "rejected" <<< "$out" && [ "$(calls)" = 1 ] && untouched "$3" "$4"; then
+    ok "launcher: rejects $1, and leaves that folder alone"
+  else bad "reject $1 (exit $code, calls $(calls)): $out"; fi
+}
+setup=
+reject_case "a launch-file path outside the runs folder" "$outside" "$outside" "$tmp/outside-before.json"
+mkdir -p "$sur/outside-sibling"; "$rs" set "$sur/outside-sibling" status=running step=plan top="$proj"
+cp "$sur/outside-sibling/state.json" "$tmp/sibling-before.json"
+reject_case "a ../ traversal out of the runs folder" "$sur/runs/../outside-sibling" "$sur/outside-sibling" "$tmp/sibling-before.json"
+setup='ln -s "$outside" "$sur/runs/linked"'
+reject_case "a symlinked run folder pointing outside" "$sur/runs/linked" "$outside" "$tmp/outside-before.json"
+other="$tmp/other-repo"; mkdir -p "$other"
+setup='mkdir -p "$sur/runs/foreign"; "$rs" set "$sur/runs/foreign" status=running step=plan top="$other"; cp "$sur/runs/foreign/state.json" "$tmp/foreign-before.json"'
+reject_case "a run folder whose top is another repository" "$sur/runs/foreign" "$sur/runs/foreign" "$tmp/foreign-before.json"
+setup=
+# A run created before this launch (an old run of this repository) is not taken.
+setup='mkdir -p "$sur/runs/old"; "$rs" set "$sur/runs/old" status=running step=plan top="$proj"
+node -e '"'"'const f=process.argv[1],fs=require("fs"),j=JSON.parse(fs.readFileSync(f,"utf8"));j.createdAt="2026-12-01T00:00:00.000Z";fs.writeFileSync(f,JSON.stringify(j))'"'"' "$sur/runs/old/state.json"
+cp "$sur/runs/old/state.json" "$tmp/old-before.json"'
+reject_case "a run created before this launch" "$sur/runs/old" "$sur/runs/old" "$tmp/old-before.json"
+grep -q "before this launch" <<< "$out" && ok "launcher: the rejection says the run is older than the launch" || bad "old run message: $out"
+setup=
+
+# The session's output is never read for the run: a tool result naming another valid run of
+# this repository on a line of its own is ignored, and the launcher takes the run from the
+# launch file.
+scenario "$sat_kol" Asia/Kolkata
+sc 1 'ev_init sess-t; O="$HOME/.surrogent/runs/20261205-other"; mkdir -p "$O"
+SURROGENT_LAUNCH_FILE= "$SCRIPTS/run-state.sh" set "$O" status=running step=plan top="$PWD"
+ev_tool "$(printf "test output\nSURROGENT_RUN=%s\n" "$O")"
+new_run 20261205-real; set_state status=done step=summary outcome=finish
+ev_tool "SURROGENT_RUN=$O"; ev_result sess-t ok 0'
+launch "tool output"
+other_run="$sur/runs/20261205-other"
+[ "$code" -eq 0 ] && [ "$(calls)" = 1 ] && [ -d "$sur/runs/20261205-real/launcher" ] && [ "$("$rs" get "$sur/runs/20261205-real" sessionId)" = sess-t ] \
+  && [ ! -e "$other_run/.lock" ] && [ ! -e "$other_run/launcher" ] && ! "$rs" get "$other_run" sessionId >/dev/null 2>&1 \
+  && ok "launcher: SURROGENT_RUN=<another valid run> in a tool result is ignored; the launch file names the run" || bad "tool_result run (exit $code, calls $(calls)): $out"
+# A session that prints such a line but starts no run gives the launcher no run at all.
+scenario "$sat_kol" Asia/Kolkata
+mkdir -p "$sur/runs/20261205-other"; "$rs" set "$sur/runs/20261205-other" status=running step=plan top="$proj"
+cp "$sur/runs/20261205-other/state.json" "$tmp/other-before.json"
+for n in 1 2 3 4; do sc "$n" 'ev_init sess-u; ev_tool "SURROGENT_RUN=$HOME/.surrogent/runs/20261205-other"; ev_result sess-u ok 0'; done
+launch "tool output only"
+[ "$code" -eq 1 ] && [ "$(calls)" = 4 ] && untouched "$sur/runs/20261205-other" "$tmp/other-before.json" \
+  && ok "launcher: with only a SURROGENT_RUN line in the output and an empty launch file, no run is taken" || bad "line only (exit $code, calls $(calls)): $out"
+
+# A launch file that is gone after the call is a clear failure, not a guess.
+scenario "$sat_kol" Asia/Kolkata
+sc 1 'ev_init sess-g; new_run 20261205-gone; rm -f "$SURROGENT_LAUNCH_FILE"; ev_result sess-g ok 0'
+launch "gone"
+[ "$code" -eq 2 ] && grep -q "launch file" <<< "$out" && [ "$(calls)" = 1 ] && [ ! -e "$sur/runs/20261205-gone/launcher" ] \
+  && ok "launcher: a missing launch file stops it (exit 2) with the reason, taking no run" || bad "missing launch file (exit $code, calls $(calls)): $out"
+
+# A run this launch did create, but that another live process has locked, is not taken.
+scenario "$sat_kol" Asia/Kolkata
+sleep 300 & other_pid=$!; bgpids+=("$other_pid")
+sc 1 "ev_init sess-l; RUN=\"\$HOME/.surrogent/runs/20261205-locked\"; mkdir -p \"\$RUN\"
+\"\$SCRIPTS/run-state.sh\" lock \"\$RUN\" --pid $other_pid; set_state status=running step=plan top=\"\$PWD\"; ev_result sess-l ok 0"
+launch "locked"
+[ "$code" -eq 4 ] && grep -q "run is already being worked on" <<< "$out" && grep -qx "pid=$other_pid" "$sur/runs/20261205-locked/.lock/owner" \
+  && ok "launcher: a launch-file run locked by another live process is left to it (exit 4)" || bad "locked launch run (exit $code): $out"
+kill "$other_pid" 2>/dev/null || true; wait "$other_pid" 2>/dev/null || true
+
+# --resume and waiting.json entries get the same folder check.
+scenario "$sat_kol" Asia/Kolkata
+mkdir -p "$sur/runs"
+launch --resume "$outside"
+[ "$code" -eq 2 ] && grep -q "rejected" <<< "$out" && [ "$(calls)" = 0 ] && untouched "$outside" "$tmp/outside-before.json" \
+  && ok "launcher: --resume of a folder outside the runs folder is rejected" || bad "--resume outside (exit $code): $out"
+node -e 'require("fs").writeFileSync(process.argv[1], JSON.stringify([{run:process.argv[2],sessionId:"sess-o",resetAt:null,resumeAt:1,top:process.argv[3]}]))' \
+  "$sur/waiting.json" "$outside" "$proj"
+launch --resume-all
+[ "$code" -eq 0 ] && [ "$(calls)" = 0 ] && grep -q "skipping waiting.json entry" <<< "$out" && untouched "$outside" "$tmp/outside-before.json" \
+  && ok "resume-all: a planted waiting.json entry outside the runs folder is skipped and left alone" || bad "planted waiting (exit $code, calls $(calls)): $out"
 
 # --- usage errors ---
 launch

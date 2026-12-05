@@ -19,8 +19,20 @@
 # checked in the Claude Code 2.1.337 binary: a boolean, and a whole number of milliseconds.)
 # The settings file must exist; README.md, "Unattended runs", shows it.
 #
-# The skill prints SURROGENT_RUN=<run folder> when it starts; the session id comes from the
-# stream-json events. Each call's output is kept in <run>/launcher/. When claude ends:
+# Which run a new session started is never read from the session's output (file contents and
+# command output there can come from the repository). Instead, for a new run the launcher makes
+# an empty launch file in its own private temp folder (mode 700) and passes its path to claude
+# as SURROGENT_LAUNCH_FILE; the Bash commands the skill runs inherit claude's environment, and
+# run-state.sh writes the run folder's real path into that file when it creates the run's
+# state.json, once, and only while the file is empty. The launcher reads only that file. The
+# folder named there must be directly in the runs folder by real path (~/.surrogent/runs, or
+# the parent of SURROGENT_RUN_DIR when that is set), have a state.json whose "top" is this
+# repository and whose "createdAt" is not before this launch; otherwise the launcher stops
+# (exit 2) with the reason, and when another live process holds its lock, with exit 4. A
+# launch file that is gone after a call is a failure too (exit 2), never a guess. The same
+# folder check (without the repository and time) applies to --resume <run> and to every run
+# in waiting.json (a run that fails it is skipped and left alone). The session id comes from the stream-json events.
+# Each call's output is kept in <run>/launcher/. When claude ends:
 #   - the run's state.json (see run-state.sh) says done, needs-owner or failed: print the outcome
 #     and stop (exit 0, 3 or 1);
 #   - the output shows a usage-limit stop (the text "You've hit your ... limit" in the result,
@@ -59,6 +71,10 @@ rs="$here/run-state.sh"
 
 sur="${HOME:?HOME is not set}/.surrogent"
 runs_dir="$sur/runs"
+# Run folders the launcher accepts live directly in this folder: ~/.surrogent/runs, or the
+# parent of SURROGENT_RUN_DIR when that is set.
+runs_root=$runs_dir
+[ -z "${SURROGENT_RUN_DIR:-}" ] || runs_root=$(dirname "$SURROGENT_RUN_DIR")
 settings="$sur/unattended-settings.json"
 waiting_file="$sur/waiting.json"
 wlock="$sur/waiting.lock"
@@ -137,6 +153,31 @@ function writeAtomic(file, data) {
   fs.writeFileSync(tmp, data);
   fs.renameSync(tmp, file);
 }
+// checkRun: the real path of a run folder, or an Error. It must be a folder directly inside the
+// runs folder (both compared by real path, so "..", symlinks and paths elsewhere fail), hold a
+// readable state.json, when top is given belong to that repository (state.json "top"), and when
+// after (epoch ms) is given have been created then or later (state.json "createdAt").
+function checkRun(p, root, top, after) {
+  const path = require("path");
+  if (typeof p !== "string" || !path.isAbsolute(p)) return new Error(`not an absolute path: ${p}`);
+  let rootReal, real;
+  try { rootReal = fs.realpathSync(root); } catch { return new Error(`no runs folder ${root}`); }
+  try { real = fs.realpathSync(p); } catch { return new Error(`no such folder: ${p}`); }
+  if (path.dirname(real) !== rootReal || !fs.statSync(real).isDirectory()) return new Error(`${p} (${real}) is not a folder directly in ${rootReal}`);
+  let st;
+  try { st = JSON.parse(fs.readFileSync(path.join(real, "state.json"), "utf8")); } catch { return new Error(`${real} has no readable state.json`); }
+  if (top) {
+    let want, got;
+    try { want = fs.realpathSync(top); } catch { want = top; }
+    try { got = typeof st.top === "string" ? fs.realpathSync(st.top) : ""; } catch { got = st.top; }
+    if (got !== want) return new Error(`${real} belongs to ${st.top || "no repository"}, not ${want}`);
+  }
+  if (after) {
+    const c = Date.parse(st.createdAt);
+    if (!Number.isFinite(c) || c < Number(after)) return new Error(`${real} was created ${st.createdAt || "at an unknown time"}, before this launch`);
+  }
+  return real;
+}
 const readWaiting = (file) => {
   if (!fs.existsSync(file)) return [];
   const w = JSON.parse(fs.readFileSync(file, "utf8"));
@@ -151,13 +192,9 @@ if (mode === "parse") {
   const [outFile, errFile, code] = args;
   const out = fs.existsSync(outFile) ? fs.readFileSync(outFile, "utf8") : "";
   const err = fs.existsSync(errFile) ? fs.readFileSync(errFile, "utf8") : "";
-  let sid = "", run = "", retryRate = false, isError = false;
+  let sid = "", retryRate = false, isError = false;
   const texts = [];
   for (const line of out.split("\n")) {
-    if (!run) {
-      const r = /SURROGENT_RUN=(\/[^"\\\s]+)/.exec(line);
-      if (r && fs.existsSync(r[1] + "/state.json")) run = r[1];
-    }
     let e;
     try { e = JSON.parse(line); } catch { continue; }
     if (!e || typeof e !== "object") continue;
@@ -176,7 +213,7 @@ if (mode === "parse") {
   const hit = texts.find((t) => LIMIT.test(t));
   const limit = hit !== undefined || ((Number(code) !== 0 || isError) && retryRate);
   const at = hit !== undefined ? parseReset(hit) : null;
-  console.log(`sid=${sid}\nrun=${run}\nlimit=${limit ? 1 : 0}`);
+  console.log(`sid=${sid}\nlimit=${limit ? 1 : 0}`);
   if (at !== null) console.log(`reset=${Math.round(at / 1000)}\nresetIso=${new Date(at).toISOString()}`);
 } else if (mode === "put") {
   const [file, run, sessionId, resetAt, resumeAt, top] = args;
@@ -191,6 +228,10 @@ if (mode === "parse") {
 } else if (mode === "resume-at") {
   const e = readWaiting(args[0]).find((x) => x.run === args[1]);
   if (e && Number.isFinite(Number(e.resumeAt))) console.log(Math.round(Number(e.resumeAt)));
+} else if (mode === "check-run") {
+  const ok = checkRun(args[0], args[1], args[2], args[3]);
+  if (ok instanceof Error) { console.error(ok.message); process.exit(1); }
+  console.log(ok);
 } else if (mode === "epoch") {
   const t = Date.parse(args[0]);
   if (Number.isFinite(t)) console.log(Math.round(t / 1000));
@@ -232,7 +273,7 @@ release_lock() {
   "$rs" unlock "$held" --pid $$ >/dev/null 2>&1 || true
   held=
 }
-tmpd=$(mktemp -d)
+tmpd=$(mktemp -d "${TMPDIR:-/tmp}/surrogent-run.XXXXXX")
 cleanup() { release_lock; rm -rf "$tmpd"; }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -253,23 +294,34 @@ outcome() {
 watchdog=(CLAUDE_CODE_RETRY_WATCHDOG=1 CLAUDE_CODE_RETRY_WATCHDOG_MAX_USAGE_LIMIT_WAIT_MS=21600000)
 calls=0
 a_out=; a_err=; a_code=0
-attempt() { # attempt <dir> <prompt> <session or empty>
+launch_file=; launch_ms=
+attempt() { # attempt <dir> <prompt> <session or empty> [launch file]
   calls=$((calls + 1))
   a_out="$tmpd/$calls.jsonl"; a_err="$tmpd/$calls.err"
-  local args=(-p "$2")
+  local args=(-p "$2") extra=()
+  [ -z "${4:-}" ] || extra=(SURROGENT_LAUNCH_FILE="$4")
   [ -z "$3" ] || args+=(--resume "$3")
   args+=(--settings "$settings" --add-dir "$runs_dir" --strict-mcp-config --output-format stream-json --verbose)
   a_code=0
-  (cd "$1" && env SURROGENT_UNATTENDED=1 SURROGENT_CHECKS_APPROVED=1 SURROGENT_LOCK_PID=$$ "${watchdog[@]}" \
+  (cd "$1" && env SURROGENT_UNATTENDED=1 SURROGENT_CHECKS_APPROVED=1 SURROGENT_LOCK_PID=$$ "${watchdog[@]}" ${extra[@]+"${extra[@]}"} \
      claude "${args[@]}" < /dev/null > "$a_out" 2> "$a_err") || a_code=$?
 }
-an_sid=; an_run=; an_limit=0; an_reset=; an_reset_iso=
+an_sid=; an_limit=0; an_reset=; an_reset_iso=
 analyze() {
   local k v
-  an_sid=; an_run=; an_limit=0; an_reset=; an_reset_iso=
+  an_sid=; an_limit=0; an_reset=; an_reset_iso=
   while IFS='=' read -r k v; do
-    case "$k" in sid) an_sid=$v ;; run) an_run=$v ;; limit) an_limit=$v ;; reset) an_reset=$v ;; resetIso) an_reset_iso=$v ;; esac
+    case "$k" in sid) an_sid=$v ;; limit) an_limit=$v ;; reset) an_reset=$v ;; resetIso) an_reset_iso=$v ;; esac
   done < <(js analyze "$a_out" "$a_err" "$a_code")
+}
+# check_run <path> [repo] [epoch ms]: prints the run folder's real path when it is directly in
+# the runs folder (and belongs to the repository and was created at or after that time, when
+# given); otherwise says why and fails.
+check_run() {
+  local real
+  if real=$(js check-run "$1" "$runs_root" "${2:-}" "${3:-}" 2>"$tmpd/check.err"); then printf '%s\n' "$real"; return 0; fi
+  say "rejected run folder: $(cat "$tmpd/check.err")"
+  return 1
 }
 keep_logs() {
   mkdir -p "$1/launcher"
@@ -280,14 +332,21 @@ keep_logs() {
 
 # drive <run or empty> <dir> <prompt> <session or empty>: calls claude until the run ends.
 drive() {
-  local run=$1 dir=$2 prompt=$3 sid=$4 fails=0 status name resume_at wait_s
+  local run=$1 dir=$2 prompt=$3 sid=$4 fails=0 status name resume_at wait_s named
   while :; do
-    attempt "$dir" "$prompt" "$sid"
+    if [ -z "$run" ]; then attempt "$dir" "$prompt" "$sid" "$launch_file"; else attempt "$dir" "$prompt" "$sid"; fi
     analyze
     [ -z "$an_sid" ] || sid=$an_sid
-    if [ -z "$run" ] && [ -n "$an_run" ]; then
-      run=$an_run
-      take_lock "$run" || return 4
+    if [ -z "$run" ] && [ -n "$launch_file" ]; then
+      if [ ! -f "$launch_file" ]; then
+        say "the launch file $launch_file is gone, so which run this session started cannot be told; stopping"
+        return 2
+      fi
+      named=$(head -n 1 "$launch_file")
+      if [ -n "$named" ]; then
+        run=$(check_run "$named" "$dir" "$launch_ms") || { say "the launch file names a run folder that is not this launch's run; stopping"; return 2; }
+        take_lock "$run" || return 4
+      fi
     fi
     status=
     if [ -n "$run" ]; then
@@ -332,8 +391,8 @@ drive() {
 
 # resume_run <run folder>
 resume_run() {
-  local run=$1 status sid top resume_at r prompt
-  [ -f "$run/state.json" ] || { say "no state.json in $run"; return 2; }
+  local run status sid top resume_at r prompt
+  run=$(check_run "$1") || return 2
   take_lock "$run" || return 4
   status=$("$rs" get "$run" status 2>/dev/null || true)
   case "$status" in done|needs-owner|failed) outcome "$run" "$status"; return $? ;; esac
@@ -366,12 +425,12 @@ resume_all() {
     while IFS="$(printf '\t')" read -r ra run; do
       [ -n "$run" ] || continue
       case "$skipped" in *" $run "*) continue ;; esac
+      if ! check_run "$run" >/dev/null; then say "skipping waiting.json entry $run"; skipped="$skipped$run "; continue; fi
       if [ "$ra" -le "$t" ]; then due+=("$run")
       elif [ -z "$next" ] || [ "$ra" -lt "$next" ]; then next=$ra; fi
     done < <(waiting list)
     if [ "${#due[@]}" -gt 0 ]; then
       for run in "${due[@]}"; do
-        if [ ! -f "$run/state.json" ]; then say "$run is gone; dropping it from waiting.json"; waiting del "$run"; continue; fi
         rc=0; resume_run "$run" || rc=$?
         case "$rc" in 0|1|3) ;; *) skipped="$skipped$run "; say "skipping $run for now (exit $rc)" ;; esac
       done
@@ -401,7 +460,6 @@ case "$1" in
     [ $# -eq 2 ] && [ -n "$2" ] || usage
     case "$2" in */*) run=$2 ;; *) run="$runs_dir/$2" ;; esac
     [ -d "$run" ] || { say "no such run: $2"; exit 2; }
-    run=$(cd "$run" && pwd -P)
     rc=0; resume_run "$run" || rc=$?
     exit "$rc" ;;
   --resume-all)
@@ -414,6 +472,10 @@ case "$1" in
     case "$1" in -*) usage ;; esac
     [ -d "$repo" ] || { say "no such folder: $repo"; exit 2; }
     dir=$(cd "$repo" && pwd -P)
+    # The launch file: empty, in this launcher's own temp folder (mode 700).
+    chmod 700 "$tmpd"
+    launch_file="$tmpd/launch-run"; : > "$launch_file"; chmod 600 "$launch_file"
+    launch_ms=$(node -e 'process.stdout.write(String(Date.now()))')
     rc=0; drive "" "$dir" "Use the surrogent skill to do this task: $1" "" || rc=$?
     exit "$rc" ;;
 esac
