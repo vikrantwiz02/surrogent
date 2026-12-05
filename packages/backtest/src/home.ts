@@ -31,7 +31,10 @@ export async function prepareHome(opts: HomeOptions = {}): Promise<HermeticHome>
     if (done) return;
     done = true;
     for (const [s, h] of handlers) process.removeListener(s, h);
-    rmSync(home, { recursive: true, force: true });
+    // A process the run left behind can still be writing here (ENOTEMPTY); retry, and never let cleanup fail the run.
+    try { rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch (e) {
+      console.warn(`warning: could not remove the temp HOME ${home}: ${(e as Error).message}`);
+    }
   };
   for (const s of sigs) { const h = () => { cleanup(); process.kill(process.pid, s); }; handlers.set(s, h); process.on(s, h); }
   try {

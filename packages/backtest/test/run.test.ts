@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync, chmodSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync, chmodSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -163,6 +163,16 @@ describe('broken runs', () => {
     const j = await judgeRun(task, r, { cacheDir: join(tmp, 'cache'), outDir: join(tmp, 'outbk') });
     expect(j.broken).toBe(true);
   });
+  it('rounds committed but nothing written to SURROGENT_RUN_DIR is broken, not unfinished', async () => {
+    const elsewhere: ClaudeRunner = async (call) => {
+      const r = await stub()(call);
+      for (const f of readdirSync(call.env.SURROGENT_RUN_DIR!)) rmSync(join(call.env.SURROGENT_RUN_DIR!, f), { recursive: true, force: true });
+      return r;
+    };
+    const r = await runTask(task, { cacheDir: join(tmp, 'cache'), outDir: join(tmp, 'outbr'), runner: elsewhere });
+    expect(r).toMatchObject({ broken: true, costUsd: 1.25 });
+    expect(r.brokenReason).toMatch(/SURROGENT_RUN_DIR/);
+  });
   it('judging failure marks the run broken, cost kept', async () => {
     const { judgeRun } = await import('../src/run.js');
     const ok = await runTask(task, { cacheDir: join(tmp, 'cache'), outDir: join(tmp, 'outbj'), runner: stub() });
@@ -315,6 +325,12 @@ describe('auth: subscription token or API key', () => {
     const env = buildEnv({ PATH: '/bin', CLAUDE_CODE_OAUTH_TOKEN: 'o', ANTHROPIC_AUTH_TOKEN: 'x' }, { runDir: '/r', ghConfigDir: '/g' });
     expect(env.CLAUDE_CODE_OAUTH_TOKEN).toBe('o');
     expect(env.ANTHROPIC_AUTH_TOKEN).toBeUndefined();
+    expect(env.ANTHROPIC_API_KEY).toBeUndefined();
+  });
+
+  it('buildEnv passes only the subscription token when both credentials are set, so the API key is never billed', () => {
+    const env = buildEnv({ PATH: '/bin', CLAUDE_CODE_OAUTH_TOKEN: 'o', ANTHROPIC_API_KEY: 'k' }, { runDir: '/r', ghConfigDir: '/g' });
+    expect(env.CLAUDE_CODE_OAUTH_TOKEN).toBe('o');
     expect(env.ANTHROPIC_API_KEY).toBeUndefined();
   });
 });

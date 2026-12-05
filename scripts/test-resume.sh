@@ -186,6 +186,21 @@ set +e; out=$("$rs" lock "$r" --pid "$live" 2>&1); code=$?; set -e
 [ "$code" -eq 3 ] && grep -q "run is already being worked on" <<< "$out" && ok "lock: a takeover already in progress gives exit 3 with 'run is already being worked on'" || bad "busy takeover (exit $code): $out"
 rm -rf "$r/.lock" "$r/.lock.takeover"
 
+# ======================= run-state.sh: new =======================
+nh="$tmp/new-home"; mkdir -p "$nh"
+set +e; out=$(HOME="$nh" SURROGENT_RUN_DIR= "$rs" new fix-the-bug); code=$?; set -e
+[ "$code" -eq 0 ] && case "$out" in "$nh/.surrogent/runs/"[0-9]*-fix-the-bug) true ;; *) false ;; esac \
+  && [ -d "$out/rounds" ] && [ -d "$out/proposals" ] \
+  && ok "new: without SURROGENT_RUN_DIR, makes ~/.surrogent/runs/<timestamp>-<slug> with rounds and proposals" || bad "new default (exit $code): $out"
+given="$tmp/given-run"
+set +e; out=$(HOME="$nh" SURROGENT_RUN_DIR="$given" "$rs" new fix-the-bug); code=$?; set -e
+[ "$code" -eq 0 ] && [ "$out" = "$given" ] && [ -d "$given/rounds" ] && [ -d "$given/proposals" ] \
+  && ok "new: SURROGENT_RUN_DIR wins over the default and is created" || bad "new given (exit $code): $out"
+set +e; out=$(HOME="$nh" SURROGENT_RUN_DIR= "$rs" new 'Bad Slug!' 2>&1); code=$?; set -e
+[ "$code" -eq 2 ] && ok "new: a slug outside a-z, 0-9 and - exits 2" || bad "new bad slug (exit $code): $out"
+set +e; out=$(cd "$tmp" && HOME="$nh" SURROGENT_RUN_DIR=rel/run "$rs" new ok-slug 2>&1); code=$?; set -e
+[ "$code" -eq 2 ] && ok "new: a relative SURROGENT_RUN_DIR exits 2" || bad "new relative (exit $code): $out"
+
 # ======================= run-state.sh: pick =======================
 runs="$tmp/pick-runs"; mkdir -p "$runs"
 mk() { mkdir -p "$runs/$1"; "$rs" set "$runs/$1" status="$2" top="$3" step=plan; sleep 1; }

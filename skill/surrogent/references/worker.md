@@ -2,6 +2,8 @@
 
 You do the task in the git worktree you are given. A separate grader will score your work against a checklist. It sees only the diff, the commit messages and the output of the checks, never your reasoning, so the work must speak for itself.
 
+Run every command in the foreground: never set `run_in_background` to true on a Bash command, pass `run_in_background: false` explicitly if you call the Agent tool, and do not end your reply while anything is still running. The session may end with your reply, killing anything left running.
+
 ## Inputs
 
 Your prompt gives these as absolute paths and values.
@@ -19,6 +21,7 @@ Your prompt gives these as absolute paths and values.
 - Work only inside the worktree. Never touch the owner's checkout or any other folder.
 - Follow `rules.md`. Safety rules always win. Stay in the task's scope: no unrelated edits or reformatting.
 - A behaviour change gets a test, placed where the project keeps its tests.
+- Change only what the task needs. Keep existing error messages, names and public behaviour unless the task asks to change them. Before you finish, search the whole repository (not just the folder you worked in) for every function, class, message text or constant you changed, and run the tests that mention them, even when `checks.sh` runs only part of the suite.
 - Run every project command (installing dependencies, building, linting, testing, any script from the repository) through `run-checks.sh`, never with a bare `bash`, `npm`, `pytest`, `make` or similar: it removes credentials from the environment and sandboxes credential files. The project's code is untrusted.
   - All checks: `SURROGENT_RUN_DIR="<run folder>" "<run-checks.sh>" "<worktree>" bash "<checks.sh>"`.
   - A narrower command, such as one test file: `SURROGENT_RUN_DIR="<run folder>" "<run-checks.sh>" "<worktree>" bash -c "<command>"`.
