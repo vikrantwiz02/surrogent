@@ -29,6 +29,10 @@ cleanup() {
   set +e   # a process already gone must not stop the rest of the cleanup
   for p in ${bgpids[@]+"${bgpids[@]}"}; do kill "$p" 2>/dev/null; done
   for d in ${rmdirs[@]+"${rmdirs[@]}"}; do rm -rf "$d"; done
+  # A disk image a test attached (only if the mount deny failed): detach before removing.
+  mount | sed -n 's/^.* on \(.*\) (.*$/\1/p' | while IFS= read -r mp; do
+    case "$mp" in "$tmp"/*) hdiutil detach -quiet -force "$mp" ;; esac
+  done
   rm -rf "$tmp"
 }
 trap cleanup EXIT
@@ -550,12 +554,18 @@ newrepo() { git init -q "$1"; git -C "$1" config user.email t@example.com; git -
 hrepo="$tmp/hookrepo"; newrepo "$hrepo"
 mkdir -p "$hrepo/.husky"; printf '#!/bin/sh\necho husky\n' > "$hrepo/.husky/pre-commit"; chmod +x "$hrepo/.husky/pre-commit"
 git -C "$hrepo" config core.hooksPath .husky
+# treesig <dir>: every entry's name, type, mode, link target and content hash (no following).
+treesig() { (cd "$1" 2>/dev/null && find -P . | LC_ALL=C sort | while IFS= read -r f; do
+  if [ -L "$f" ]; then echo "l $f $(readlink "$f")"; elif [ -d "$f" ]; then echo "d $f $(stat -f %Lp "$f")"
+  else echo "f $f $(stat -f %Lp "$f") $(cksum < "$f")"; fi; done) || echo absent; }
+hsig=$(treesig "$hrepo/.husky")
+# A work-tree hooks folder (core.hooksPath=.husky) that a check changes is put back as it
+# was; hooks never run through safe-git.sh, so that is enough, and no owner is needed.
 for mutation in 'echo "echo planted" >> .husky/pre-commit' 'chmod -x .husky/pre-commit' 'printf "#!/bin/sh\n" > .husky/pre-push'; do
   set +e; out=$("$scripts/run-checks.sh" "$hrepo" sh -c "$mutation" 2>"$tmp/hk.err"); code=$?; set -e
-  if [ "$code" -eq 1 ] && [ "$(field "$out" j.ok)" = false ] \
-    && [ "$(field "$out" 'j.logTail.includes("checks changed git hooks — needs owner")')" = true ] \
-    && grep -q 'checks changed git hooks — needs owner' "$tmp/hk.err"; then
-    ok "git hooks: core.hooksPath=.husky, a check that runs '$mutation' fails with 'checks changed git hooks — needs owner'"
+  if [ "$code" -eq 0 ] && [ "$(field "$out" j.ok)" = true ] && [ "$(treesig "$hrepo/.husky")" = "$hsig" ] \
+    && ! grep -q 'needs owner' "$tmp/hk.err"; then
+    ok "git hooks: core.hooksPath=.husky, a check that runs '$mutation' passes and .husky is restored as it was"
   else bad "git hooks .husky ($mutation, exit $code): $out $(cat "$tmp/hk.err")"; fi
 done
 set +e; out=$("$scripts/run-checks.sh" "$hrepo" sh -c 'cat .husky/pre-commit >/dev/null' 2>/dev/null); code=$?; set -e
@@ -667,7 +677,8 @@ SH
         "$ch/.surrogent/other" "$repo/allowed-wt2.txt" 2>/dev/null)
     fi
     set -e
-    ctail=$(field "$cout" j.logTail); cc="$ch/.surrogent/check-cache"
+    ctail=$(field "$cout" j.logTail); cc=$(sed -n 's|^env XDG_CACHE_HOME=\(.*\)/xdg$|\1|p' <<< "$ctail")
+    case "$cc" in "$ch/.surrogent/check-cache/"?*) ;; *) bad "check-cache ($mode): not under the cache root: $cc"; cc="$ch/none" ;; esac
     den=1; for f in "$ch/.cache/x/f" "$ch/.cargo/registry/x" "$ch/.npm/x" "$ch/other/f" "$ch/.surrogent/other"; do
       grep -qxF "$f=denied" <<< "$ctail" || den=0
     done
@@ -688,8 +699,9 @@ SH
     [ "$envok" -eq 1 ] && ok "writes ($mode mode): every tool cache variable points into the check-cache" || bad "check-cache env ($mode): $ctail"
     rm -f "$repo/allowed-wt2.txt"
   done
-  [ "$(stat -f %Lp "$ch/.surrogent/check-cache" 2>/dev/null)" = 700 ] && ok "check-cache: created private (mode 700)" \
-    || bad "check-cache mode: $(stat -f %Lp "$ch/.surrogent/check-cache" 2>/dev/null)"
+  [ "$(stat -f %Lp "$ch/.surrogent/check-cache" 2>/dev/null)" = 700 ] && [ "$(stat -f %Lp "$cc" 2>/dev/null)" = 700 ] \
+    && ok "check-cache: the root and the per-repo folder are created private (mode 700)" \
+    || bad "check-cache mode: $(stat -f %Lp "$ch/.surrogent/check-cache" "$cc" 2>/dev/null)"
 else
   echo "NOTICE: not macOS with sandbox-exec; skipping the write allowlist tests."
 fi
@@ -820,9 +832,8 @@ subrepo_case nosandbox
 
 # --- needs-owner marker: written by run-checks.sh, outside the sandbox ---
 mkr="$tmp/mkrepo"; newrepo "$mkr"
-mkdir -p "$mkr/.husky"; printf '#!/bin/sh\necho h\n' > "$mkr/.husky/pre-commit"; git -C "$mkr" config core.hooksPath .husky
 runA="$tmp/runA"; mkdir -p "$runA"
-set +e; out=$(SURROGENT_RUN_DIR="$runA" "$scripts/run-checks.sh" "$mkr" sh -c 'echo "echo x" >> .husky/pre-commit' 2>/dev/null); code=$?; set -e
+set +e; out=$(SURROGENT_CHECKS_NO_SANDBOX=1 SURROGENT_RUN_DIR="$runA" "$scripts/run-checks.sh" "$mkr" sh -c 'echo "echo x" > .git/hooks/pre-commit' 2>/dev/null); code=$?; set -e
 [ "$code" -eq 1 ] && [ "$(head -n 1 "$runA/needs-owner" 2>/dev/null)" = "checks changed git hooks — needs owner" ] \
   && ok "marker: changed hooks write \$SURROGENT_RUN_DIR/needs-owner with the reason" || bad "marker in run dir (exit $code): $out"
 if [ "$(uname -s)" = Darwin ] && [ -x /usr/bin/sandbox-exec ]; then
@@ -942,6 +953,136 @@ set +e; "$scripts/run-checks.sh" "$repo" sh -c 'echo no test command; exit 2' >/
   && ok "marker: a symlink at the state-folder marker path is refused too" || bad "marker state symlink: $(cat "$victim") $(cat "$tmp/ms2.err")"
 rm -f "$SURROGENT_STATE_DIR/needs-owner-$skey"
 
+# === wave 2 ===
+if [ "$(uname -s)" = Darwin ] && [ -x /usr/bin/sandbox-exec ]; then
+  # --- A: run-checks.sh's own files (log, tail, npmrc) are out of the checks' reach ---
+  ah="$tmp/a-home"; mkdir -p "$ah/.ssh"; echo orig-zshrc > "$ah/.zshrc"; echo FAKE-KEY-4711 > "$ah/.ssh/id_test"
+  # The check finds the file its own stdout goes to (run-checks.sh's log; F_GETPATH)
+  # and plants a .tail symlink next to it, then swaps the log for a symlink to a key.
+  cat > "$tmp/logpath.sh" <<'SH'
+# stderr is the log (stdout is the command substitution's pipe here)
+perl -e 'my $b="\0"x1024; fcntl(STDERR, 50, $b) or exit 1; $b =~ s/\0.*//s; print "$b\n"'
+SH
+  set +e; o=$(SURROGENT_REAL_HOME="$ah" "$scripts/run-checks.sh" "$repo" sh -c '
+    p=$(sh "$2"); echo "log=$p"; ln -s "$1" "$p.tail" 2>/dev/null && echo planted || echo plant=denied' _ "$ah/.zshrc" "$tmp/logpath.sh" 2>/dev/null); set -e
+  t=$(field "$o" j.logTail); lp=$(sed -n 's/^log=//p' <<< "$t")
+  [ -n "$lp" ] && [ "$(cat "$ah/.zshrc")" = orig-zshrc ] && ok "own files: a .tail symlink next to the log does not make run-checks.sh write ~/.zshrc" \
+    || bad "own files tail: log '$lp'; ~/.zshrc is now: $(head -c 200 "$ah/.zshrc")"
+  [ -n "$lp" ] && rm -f "$lp.tail"
+  set +e; o=$(SURROGENT_REAL_HOME="$ah" "$scripts/run-checks.sh" "$repo" sh -c '
+    p=$(sh "$2"); echo "log=$p"; ln -sf "$1" "$p" 2>/dev/null && echo swapped || echo swap=denied' _ "$ah/.ssh/id_test" "$tmp/logpath.sh" 2>/dev/null); set -e
+  ! grep -q FAKE-KEY-4711 <<< "$o" && ok "own files: swapping the log for a symlink to an ssh key leaks nothing into logTail" \
+    || bad "own files log: the key leaked: $o"
+  lp=$(sed -n 's/^log=//p' <<< "$(field "$o" j.logTail)"); [ -n "$lp" ] && [ -L "$lp" ] && rm -f "$lp"
+  # The private folder: a check can neither list nor read it (its stdout still arrives).
+  set +e; o=$("$scripts/run-checks.sh" "$repo" sh -c 'echo visible; for d in "$TMPDIR"/*/; do ls "$d" >/dev/null 2>&1 && echo "listed=$d"; done; true' 2>/dev/null); set -e
+  t=$(field "$o" j.logTail)
+  grep -qx visible <<< "$t" && ! grep -q '^listed=.*run-checks-priv' <<< "$t" \
+    && ok "own files: the private folder cannot be listed by a check, and the check's output still arrives" || bad "own files private: $t"
+
+  # --- B: no mounting over folders checks must never write ---
+  mh="$tmp/m-home"; mkdir -p "$mh/.config/git"
+  if hdiutil create -quiet -size 2m -fs HFS+ -volname sgtest "$tmp/sgtest.dmg" 2>/dev/null; then
+    set +e; o=$(SURROGENT_REAL_HOME="$mh" "$scripts/run-checks.sh" "$repo" sh -c \
+      'hdiutil attach -nobrowse -mountpoint "$1" "$2" >/dev/null 2>&1 && echo attach=ok || echo attach=failed' _ "$mh/.config/git" "$tmp/sgtest.dmg" 2>/dev/null); set -e
+    if mount | grep -qF " on $mh/.config/git "; then mounted=1; hdiutil detach -quiet -force "$mh/.config/git"; else mounted=0; fi
+    [ "$mounted" -eq 0 ] && grep -qx attach=failed <<< "$(field "$o" j.logTail)" \
+      && ok "mounts: hdiutil attach over ~/.config/git fails inside the sandbox and nothing stays mounted" || bad "mounts: mounted=$mounted $o"
+    hdiutil info | grep -q "$tmp/sgtest.dmg" && bad "mounts: the image is still attached" || ok "mounts: the image is not left attached"
+  else echo "NOTICE: hdiutil create failed; skipping the mount test."; fi
+
+  # --- C: only this user's T/ temp folder, not C/ or X/ ---
+  ucache=$(getconf DARWIN_USER_CACHE_DIR); utemp=$(getconf DARWIN_USER_TEMP_DIR)
+  cf="${ucache%/}/sg-wave2-test-$$"; tf="${utemp%/}/sg-wave2-test-$$"
+  set +e; o=$("$scripts/run-checks.sh" "$repo" bash "$tmp/writes.sh" "$cf" "$tf" 2>/dev/null); set -e
+  t=$(field "$o" j.logTail); rm -f "$cf" "$tf"
+  grep -qxF "$cf=denied" <<< "$t" && grep -qxF "$tf=written" <<< "$t" \
+    && ok "temp: the user cache folder (C/) is not writable; the user temp folder (T/) is" || bad "temp C/T: $t"
+
+  # --- T1: the checks' cache root is checked before use ---
+  t1h="$tmp/t1home"; mkdir -p "$t1h"; chmod 700 "$t1h" "$SURROGENT_STATE_DIR"
+  t1run() { env -u SURROGENT_CHECK_CACHE HOME="$t1h" SURROGENT_REAL_HOME="$t1h" "$@" "$scripts/run-checks.sh" "$repo" sh -c 'echo ran' 2>"$tmp/t1.err"; }
+  mkdir -p "$tmp/t1elsewhere" "$t1h/.surrogent"; ln -s "$tmp/t1elsewhere" "$t1h/.surrogent/check-cache"
+  set +e; o=$(t1run); c=$?; set -e
+  [ "$c" -eq 1 ] && ! grep -qx ran <<< "$(field "$o" j.logTail)" && grep -q "checks' cache .* is a symlink" "$tmp/t1.err" \
+    && ok "check cache: a symlinked cache root is refused" || bad "check cache symlink (exit $c): $o $(cat "$tmp/t1.err")"
+  rm -f "$t1h/.surrogent/check-cache"; mkdir -m 755 "$t1h/.surrogent/check-cache"
+  set +e; o=$(t1run); c=$?; set -e
+  [ "$c" -eq 1 ] && grep -q "checks' cache .* is not mode 700" "$tmp/t1.err" && ok "check cache: a cache root that is not mode 700 is refused" \
+    || bad "check cache mode (exit $c): $o $(cat "$tmp/t1.err")"
+  chmod 700 "$t1h/.surrogent/check-cache"
+  set +e; o=$(t1run SURROGENT_CHECK_CACHE="$SURROGENT_STATE_DIR"); c=$?; set -e
+  [ "$c" -eq 1 ] && grep -q "checks' cache .* overlaps" "$tmp/t1.err" && ok "check cache: the state folder as the cache is refused" \
+    || bad "check cache = state (exit $c): $o $(cat "$tmp/t1.err")"
+  mkdir -p "$tmp/t1bin/cc"; chmod 700 "$tmp/t1bin/cc"
+  set +e; o=$(t1run PATH="$tmp/t1bin:$PATH" SURROGENT_CHECK_CACHE="$tmp/t1bin/cc"); c=$?; set -e
+  [ "$c" -eq 1 ] && grep -q "checks' cache .* overlaps" "$tmp/t1.err" && ok "check cache: a cache inside a bin folder on PATH is refused" \
+    || bad "check cache in bin (exit $c): $o $(cat "$tmp/t1.err")"
+  set +e; o=$(t1run SURROGENT_CHECK_CACHE="$t1h"); c=$?; set -e
+  [ "$c" -eq 1 ] && grep -q "checks' cache .* overlaps" "$tmp/t1.err" && ok "check cache: the home itself as the cache is refused" \
+    || bad "check cache = home (exit $c): $o $(cat "$tmp/t1.err")"
+  # The roots cannot be renamed or replaced by a check.
+  set +e; o=$(env -u SURROGENT_CHECK_CACHE SURROGENT_CHECKS_TEST_TMPDIR_ONLY=1 HOME="$t1h" SURROGENT_REAL_HOME="$t1h" "$scripts/run-checks.sh" "$repo" sh -c '
+    r=$(dirname "$XDG_CACHE_HOME"); c=$(dirname "$r"); s=$(dirname "$c")
+    for d in "$r" "$c" "$s"; do if mv "$d" "$d.moved" 2>/dev/null; then echo "moved=$d"; else echo "kept=$d"; fi; done' 2>/dev/null); set -e
+  t=$(field "$o" j.logTail)
+  [ "$(grep -c '^kept=' <<< "$t")" = 3 ] && ok "check cache: the per-repo folder, the cache root and ~/.surrogent cannot be renamed" || bad "check cache rename: $t"
+
+  # --- T3: one cache per repository ---
+  set +e
+  x1=$(field "$(env -u SURROGENT_CHECK_CACHE HOME="$t1h" SURROGENT_REAL_HOME="$t1h" "$scripts/run-checks.sh" "$repo" sh -c 'echo "$XDG_CACHE_HOME"' 2>/dev/null)" j.logTail)
+  x2=$(field "$(env -u SURROGENT_CHECK_CACHE HOME="$t1h" SURROGENT_REAL_HOME="$t1h" "$scripts/run-checks.sh" "$tmp/hookrepo" sh -c 'echo "$XDG_CACHE_HOME"' 2>/dev/null)" j.logTail)
+  x3=$(field "$(env -u SURROGENT_CHECK_CACHE HOME="$t1h" SURROGENT_REAL_HOME="$t1h" "$scripts/run-checks.sh" "$repo" sh -c 'echo "$XDG_CACHE_HOME"' 2>/dev/null)" j.logTail)
+  set -e
+  case "$x1" in "$t1h/.surrogent/check-cache/"?*/xdg*) p1=1 ;; *) p1=0 ;; esac
+  [ "$p1" -eq 1 ] && [ "$x1" != "$x2" ] && [ "$x1" = "$x3" ] \
+    && ok "check cache: each repository gets its own folder under the cache root, the same one every run" || bad "check cache per repo: $x1 | $x2 | $x3"
+
+  # --- T2: every .git in the work tree is fingerprinted (move out, edit, move back) ---
+  t2="$tmp/t2"; newrepo "$t2"; newrepo "$t2/vendor/x"
+  set +e; o=$("$scripts/run-checks.sh" "$t2" sh -c '
+    mv vendor/x "$TMPDIR/t2x" && printf "[core]\n\tfsmonitor = /bin/false\n" >> "$TMPDIR/t2x/.git/config" && mv "$TMPDIR/t2x" vendor/x && echo moved-back' 2>/dev/null); c=$?; set -e
+  grep -qx moved-back <<< "$(field "$o" j.logTail)" && [ "$c" -eq 1 ] && grep -q "needs owner" <<< "$(field "$o" j.logTail)" \
+    && ok "nested .git: moving a nested repo out, editing its .git/config and moving it back stops with needs owner" || bad "nested move-back (exit $c): $o"
+  t2s="$tmp/t2s"; newrepo "$t2s"; git -C "$t2s" -c protocol.file.allow=always submodule add -q "$subsrc" sub >/dev/null 2>&1; git -C "$t2s" commit -qm sub
+  set +e; o=$("$scripts/run-checks.sh" "$t2s" sh -c '
+    mv sub "$TMPDIR/t2sub" && printf "gitdir: /nowhere\n" > "$TMPDIR/t2sub/.git" && mv "$TMPDIR/t2sub" sub && echo moved-back' 2>/dev/null); c=$?; set -e
+  [ "$c" -eq 1 ] && grep -q "needs owner" <<< "$(field "$o" j.logTail)" \
+    && ok "submodule: moving it out, editing sub/.git and moving it back stops with needs owner" || bad "submodule move-back (exit $c): $o"
+  # .GIT in any case is denied too (case-insensitive file system).
+  set +e; o=$("$scripts/run-checks.sh" "$t2" sh -c 'if mkdir lib 2>/dev/null && { echo x > lib/.GIT; } 2>/dev/null; then echo upper=written; else echo upper=denied; fi' 2>/dev/null); set -e
+  grep -qx upper=denied <<< "$(field "$o" j.logTail)" && ok "nested .git: .GIT is denied as well" || bad "nested .GIT: $o"
+
+  # --- H: husky's gitignored .husky/_ made by an install step is undone, not a stop ---
+  hk="$tmp/huskyH"; newrepo "$hk"; git -C "$hk" config core.hooksPath .husky/_
+  runH="$tmp/runH"; mkdir -p "$runH"
+  set +e; o=$(SURROGENT_RUN_DIR="$runH" "$scripts/run-checks.sh" "$hk" sh -c 'mkdir -p .husky/_ && printf "#!/bin/sh\n" > .husky/_/pre-commit && echo prepared' 2>/dev/null); c=$?; set -e
+  [ "$c" -eq 0 ] && [ "$(field "$o" j.ok)" = true ] && [ ! -e "$runH/needs-owner" ] && [ ! -e "$hk/.husky/_" ] \
+    && ok "husky: an install that creates .husky/_ passes, no needs-owner, and .husky/_ is removed again" || bad "husky create (exit $c): $o $(ls -R "$hk/.husky" 2>&1)"
+  mkdir -p "$hk/.husky/_"; printf '#!/bin/sh\necho h\n' > "$hk/.husky/_/h"; hs=$(treesig "$hk/.husky/_")
+  victim_dir="$tmp/hvictim"; mkdir -p "$victim_dir"; echo keep > "$victim_dir/keep"
+  set +e; o=$(SURROGENT_RUN_DIR="$runH" "$scripts/run-checks.sh" "$hk" sh -c 'rm -rf .husky/_ && ln -s "$1" .husky/_ && echo linked' _ "$victim_dir" 2>/dev/null); c=$?; set -e
+  [ "$c" -eq 0 ] && [ ! -L "$hk/.husky/_" ] && [ "$(treesig "$hk/.husky/_")" = "$hs" ] && [ "$(cat "$victim_dir/keep")" = keep ] \
+    && [ "$(ls "$victim_dir")" = keep ] && [ ! -e "$runH/needs-owner" ] \
+    && ok "husky: .husky/_ replaced by a symlink is restored; the link is removed and its target untouched" || bad "husky symlink (exit $c): $o; $(ls -la "$hk/.husky" "$victim_dir")"
+  # A symlinked folder above the hooks folder: nothing is removed through it; needs owner.
+  set +e; o=$(SURROGENT_RUN_DIR="$runH" "$scripts/run-checks.sh" "$hk" sh -c 'mv .husky .h2 && mkdir -p "$1/_" && ln -s "$1" .husky && echo x > "$1/_/h"' _ "$victim_dir" 2>/dev/null); c=$?; set -e
+  [ "$c" -eq 1 ] && [ -e "$victim_dir/keep" ] && [ -e "$victim_dir/_/h" ] && [ -f "$runH/needs-owner" ] \
+    && ok "husky: a symlink above the hooks folder is not followed by the restore; the run stops with needs owner" || bad "husky parent symlink (exit $c): $o"
+  rm -f "$runH/needs-owner"
+fi
+
+# --- M1: the fingerprint has a cap; hitting it means needs owner, never a hang ---
+m1="$tmp/m1"; newrepo "$m1"; newrepo "$m1/a"; newrepo "$m1/b"
+set +e; o=$(SURROGENT_CHECKS_FP_MAX=2 "$scripts/run-checks.sh" "$m1" true 2>/dev/null); c=$?; set -e
+[ "$c" -eq 1 ] && grep -q "needs owner" <<< "$(field "$o" j.logTail)" && ok "fingerprint cap: too many .git entries stop with needs owner" \
+  || bad "fingerprint cap (exit $c): $o"
+
+# --- M3: run-checks.sh's own git is an absolute path; relative PATH entries are dropped ---
+mkdir -p "$tmp/relbin"; printf '#!/bin/sh\ntouch "%s"\nexec /usr/bin/false\n' "$tmp/relgit.marker" > "$tmp/relbin/git"; chmod +x "$tmp/relbin/git"
+set +e; (cd "$tmp/relbin" && PATH=".:$PATH" "$scripts/run-checks.sh" "$repo" true >/dev/null 2>&1); set -e
+[ ! -e "$tmp/relgit.marker" ] && ok "PATH: a relative PATH entry (.) with a fake git is never used by run-checks.sh" || bad "PATH: ./git ran"
+
 # --- the no-checks script (SKILL.md step 3.4) ---
 # The exact script the skill writes when nothing can run, taken from SKILL.md itself.
 awk '/If nothing can run/{f=1} f&&/```bash/{g=1;next} g&&/```/{exit} g{sub(/^ +/,""); print}' \
@@ -1058,8 +1199,7 @@ set +e; out=$("$scripts/record-round.sh" "$run" 1 2>/dev/null); code=$?; set -e
 # The fallback marker: run-checks.sh without SURROGENT_RUN_DIR (as the grader's
 # verify-clean runs it) keys it by the worktree; record-round finds it from <run>/worktree.
 rm -rf "$run"; score 1 6 false; newrepo "$run/worktree"
-mkdir -p "$run/worktree/.husky"; printf '#!/bin/sh\necho h\n' > "$run/worktree/.husky/pre-commit"; git -C "$run/worktree" config core.hooksPath .husky
-"$scripts/run-checks.sh" "$run/worktree" sh -c 'echo "echo x" >> .husky/pre-commit' >/dev/null 2>&1 || true
+SURROGENT_CHECKS_NO_SANDBOX=1 "$scripts/run-checks.sh" "$run/worktree" sh -c 'echo "echo x" > .git/hooks/pre-commit' >/dev/null 2>&1 || true
 set +e; out=$("$scripts/record-round.sh" "$run" 1 2>/dev/null); code=$?; set -e
 [ ! -e "$run/needs-owner" ] && [ "$code" -eq 1 ] && [ "$(decision)" = "stop/needs-owner" ] \
   && ok "record-round: the state-folder marker that run-checks.sh wrote for <run>/worktree stops the run" \
