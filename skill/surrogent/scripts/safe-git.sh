@@ -35,6 +35,8 @@
 #     on a conflict before `cherry-pick --continue` keep their authors;
 #   - rebase keeps the authors of the commits it replays (by design: upstream commits stay
 #     theirs, and the run's own already have the identity), and an explicit --author wins.
+#   - a fetch or pull during a run records what it fetched in the run's upstream-shas.txt
+#     (see "Upstream snapshot" below), so merging or rebasing onto it passes the check.
 # record-round.sh checks every commit the run made and fails a gate on any other email.
 # The identity comes from, in this order:
 #   1. $SURROGENT_RUN_DIR/identity.json, when SURROGENT_RUN_DIR is set and the file exists;
@@ -142,6 +144,36 @@ case "$sub" in
   show|log) extra=(--no-ext-diff) ;;
   *) extra=() ;;
 esac
+# Upstream snapshot. While a run identity is active (from a run folder's identity.json), a
+# successful fetch or pull adds the SHAs it brought in (every remote-tracking ref, and
+# FETCH_HEAD) to that run folder's upstream-shas.txt, which record-round.sh treats as upstream:
+# commits reachable from them are not the run's. A SHA that reaches one of the run's own
+# commits (reachable from HEAD before the command and not from base.txt or a recorded SHA, as
+# after `fetch . HEAD:refs/remotes/x/y` or fetching the pushed branch back) is not added.
+record_upstream() { # <run-dir> <HEAD before the command, or empty>
+  local list="$1/upstream-shas.txt" pre=$2 snap=() line s mb out ok
+  [ -f "$list" ] || { echo "safe-git.sh: no $list; the fetched SHAs are not recorded as upstream" >&2; return 0; }
+  [ -f "$1/base.txt" ] && snap+=("$(tr -d '[:space:]' < "$1/base.txt")")
+  while IFS= read -r line; do case "$line" in ''|*[!0-9a-f]*) ;; *) snap+=("$line") ;; esac; done < "$list"
+  for s in $(g for-each-ref --format='%(objectname)' refs/remotes) $(g rev-parse -q --verify 'FETCH_HEAD^{commit}' 2>/dev/null || true); do
+    case " ${snap[*]-} " in *" $s "*) continue ;; esac
+    ok=1
+    if [ -n "$pre" ]; then
+      for mb in $(g merge-base --all "$s" "$pre" 2>/dev/null || true); do
+        out=$(g rev-list -n 1 "$mb" --not ${snap[@]+"${snap[@]}"} 2>/dev/null) || { ok=0; break; }
+        [ -z "$out" ] || { ok=0; break; }
+      done
+    fi
+    if [ "$ok" -eq 1 ]; then printf '%s\n' "$s" >> "$list"; snap+=("$s")
+    else echo "safe-git.sh: not recording $s as upstream: it reaches this run's own commits" >&2; fi
+  done
+}
+if { [ "$sub" = fetch ] || [ "$sub" = pull ]; } && [ -n "$idfile" ] && [ -n "$id_email" ]; then
+  pre_head=$(g rev-parse -q --verify HEAD 2>/dev/null) || pre_head=
+  set +e; g "$sub" "$@"; code=$?; set -e
+  [ "$code" -ne 0 ] || record_upstream "$(dirname "$idfile")" "$pre_head"
+  exit "$code"
+fi
 if [ "$sub" = cherry-pick ] && [ -n "$id_email" ]; then
   before=$(g rev-parse -q --verify HEAD 2>/dev/null) || before=
   set +e; g cherry-pick "$@"; code=$?; set -e
@@ -151,7 +183,7 @@ if [ "$sub" = cherry-pick ] && [ -n "$id_email" ]; then
     # author and committer (commit-tree takes both from the environment and runs no hook).
     new=$before
     for c in $(g rev-list --reverse --first-parent "$before..$after"); do
-      new=$(g show -s --format=%B "$c" | g commit-tree "$(g rev-parse "$c^{tree}")" -p "$new" -F -) \
+      new=$(g cat-file commit "$c" | LC_ALL=C sed '1,/^$/d' | g commit-tree "$(g rev-parse "$c^{tree}")" -p "$new" -F -) \
         || die "cherry-pick done, but writing $c again with the identity failed; HEAD is still $after"
     done
     g update-ref -m "safe-git.sh: cherry-pick with the commit identity" HEAD "$new" "$after" \
