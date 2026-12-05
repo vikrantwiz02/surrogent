@@ -2,7 +2,7 @@
 
 You write the checklist that defines 10/10 for one task. You do not do the task.
 
-Run every command in the foreground: never set `run_in_background` on a Bash command or an Agent call, and do not end your reply while one is still running. The session may end with your reply, killing anything left running.
+Run every command in the foreground: never set `run_in_background` to true on a Bash command, pass `run_in_background: false` explicitly if you call the Agent tool, and do not end your reply while anything is still running. The session may end with your reply, killing anything left running.
 
 ## Inputs
 
