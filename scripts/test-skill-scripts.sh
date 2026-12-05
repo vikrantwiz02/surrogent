@@ -1524,6 +1524,18 @@ git -C "$upsrc" checkout -q "$ubase"
 "$scripts/safe-git.sh" -C "$uw" fetch -q --refmap= origin refs/heads/ma refs/heads/mb >/dev/null 2>&1 || true
 ! git -C "$uw" rev-parse -q --verify refs/remotes/origin/ma >/dev/null && grep -qx "$(git -C "$upsrc" rev-parse ma)" "$run/upstream-shas.txt" && grep -qx "$(git -C "$upsrc" rev-parse mb)" "$run/upstream-shas.txt" \
   && ok "safe-git.sh: a multi-ref fetch records every FETCH_HEAD entry" || bad "multi-ref FETCH_HEAD: $(cat "$run/upstream-shas.txt")"
+# An IDE autofetch (plain git, outside safe-git.sh) moves origin's ref mid-run; a safe-git.sh
+# fetch of the same upstream afterwards still records it (from FETCH_HEAD; remote-tracking
+# reflogs are not local history), so a rebase onto it passes.
+echo u3 > "$upsrc/u3.txt"; git -C "$upsrc" add u3.txt
+GIT_AUTHOR_EMAIL=other@example.com GIT_COMMITTER_EMAIL=other@example.com git -C "$upsrc" commit -qm "up 3"
+git -C "$uw" fetch -q origin
+"$scripts/safe-git.sh" -C "$uw" fetch -q origin >/dev/null 2>&1 || true
+git -C "$uw" reset -q --hard "$w1"; "$scripts/safe-git.sh" -C "$uw" rebase -q "$up" >/dev/null 2>&1
+set +e; out=$("$scripts/record-round.sh" "$run" 1); code=$?; set -e
+grep -qx "$(git -C "$upsrc" rev-parse HEAD)" "$run/upstream-shas.txt" && [ "$code" -eq 0 ] && [ "$(decision)" = "finish/ten" ] \
+  && ok "safe-git.sh: after an IDE fetch outside it, a fetch of the same upstream still records it; the rebase passes" \
+  || bad "IDE autofetch (exit $code): $out; $(cat "$run/upstream-shas.txt")"
 
 echo "$pass passed, $failn failed"
 [ "$failn" -eq 0 ]

@@ -148,11 +148,14 @@ esac
 # successful fetch or pull adds the SHAs it brought in to that run folder's upstream-shas.txt,
 # which record-round.sh treats as upstream: commits reachable from them are not the run's.
 #   - Candidates: the remote-tracking refs whose SHA the fetch changed (or created), and every
-#     FETCH_HEAD entry when the fetch rewrote FETCH_HEAD. A ref moved by other means before the
-#     fetch is never a candidate.
+#     FETCH_HEAD entry (a successful fetch or pull without --no-write-fetch-head or --dry-run
+#     writes FETCH_HEAD with what it got from the remote, so this also covers upstream that an
+#     IDE's autofetch already put in refs/remotes). A ref moved by other means is never one.
 #   - A candidate is refused when it reaches (or is) a commit that was in local history before
-#     the fetch (reachable from refs/heads/*, HEAD or any reflog) and is not covered by base.txt
-#     or a recorded SHA: genuine upstream commits are not in local history before the fetch.
+#     the fetch and is not covered by base.txt or a recorded SHA: genuine upstream commits are
+#     not in local history before the fetch. Local history is what refs/heads/* and HEAD reach,
+#     plus the reflogs of HEAD and refs/heads/* -- never the refs/remotes reflogs, which an
+#     IDE's autofetch fills with genuine upstream.
 #   - Nothing is recorded for a fetch from ".", a local path or a file:// URL (after git's
 #     url.*.insteadOf rewriting), or from a source this script cannot identify; the fetch
 #     itself still runs.
@@ -209,11 +212,20 @@ if { [ "$sub" = fetch ] || [ "$sub" = pull ]; } && [ -n "$idfile" ] && [ -n "$id
   remote_ok=1; sources_remote "$@" || remote_ok=0
   pre_refs=$(g for-each-ref --format='%(objectname) %(refname)' refs/remotes)
   fh=$(g rev-parse --path-format=absolute --git-path FETCH_HEAD 2>/dev/null) || fh=
-  pre_fh=; [ -n "$fh" ] && [ -f "$fh" ] && pre_fh=$(cat "$fh")
-  # Local history before the fetch that the snapshot does not cover.
-  heads=(--branches --reflog); g rev-parse -q --verify HEAD >/dev/null 2>&1 && heads+=(HEAD)
+  fh_written=1
+  case " $* " in *" --no-write-fetch-head "*|*" --dry-run "*) fh_written=0 ;; esac
+  # Local history before the fetch that the snapshot does not cover: branches, HEAD, and the
+  # commits still present in the reflogs of HEAD and refs/heads/* (not refs/remotes/*).
   local_ok=1
-  pre_local=$(g rev-list "${heads[@]}" --not ${snap[@]+"${snap[@]}"} 2>/dev/null) || local_ok=0
+  tips=(--branches); h=$(g rev-parse -q --verify HEAD 2>/dev/null) && tips+=("$h")
+  neg=(); for x in ${snap[@]+"${snap[@]}"}; do neg+=("^$x"); done
+  pre_local=$(
+    { g reflog show --format=%H HEAD 2>/dev/null || true
+      g for-each-ref --format='%(refname)' refs/heads | while IFS= read -r r; do
+        g reflog show --format=%H "$r" -- 2>/dev/null || true; done
+    } | g cat-file --batch-check='%(objectname) %(objecttype)' | sed -n 's/ commit$//p' \
+      | g rev-list "${tips[@]}" --stdin ${neg[@]+"${neg[@]}"} 2>/dev/null
+  ) || local_ok=0
   set +e; g "$sub" "$@"; code=$?; set -e
   [ "$code" -eq 0 ] || exit "$code"
   if [ ! -f "$list" ]; then
@@ -227,7 +239,7 @@ if { [ "$sub" = fetch ] || [ "$sub" = pull ]; } && [ -n "$idfile" ] && [ -n "$id
     g for-each-ref --format='%(objectname) %(refname)' refs/remotes | while IFS= read -r line; do
       grep -qxF -- "$line" <<< "$pre_refs" || printf '%s\n' "${line%% *}"
     done
-    if [ -n "$fh" ] && [ -f "$fh" ] && [ "$(cat "$fh")" != "$pre_fh" ]; then cut -f1 "$fh"; fi
+    if [ "$fh_written" -eq 1 ] && [ -n "$fh" ] && [ -f "$fh" ]; then cut -f1 "$fh"; fi
   )
   for c in $(printf '%s\n' "$cands" | grep -E '^[0-9a-f]{40}([0-9a-f]{24})?$' | sort -u); do
     case " ${snap[*]-} " in *" $c "*) continue ;; esac
