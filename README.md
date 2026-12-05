@@ -36,6 +36,8 @@ Out of the box, Claude Code asks before most of what a run does, so a run starte
 - **The checks approval.** Once per workspace, the skill shows you `checks.sh`, the project's build and test commands as one script, and asks before running it.
 - **Questions the skill itself asks.** A task too unclear to write acceptance criteria for (one question at the start), an AI-attribution finding when `attribution` is `ask`, and every outward action at the end.
 
+One more thing is not a question but matters when nobody is watching: your MCP servers. A session loads the MCP servers from your Claude Code configuration, such as GitHub or Slack, and their tools are outward actions (open a pull request, post a message) that the Bash `ask` rules below do not cover, because they are not Bash commands. In `claude -p` an MCP tool call is refused unless your settings allow it, but do not rely on that: start unattended runs with `--strict-mcp-config`, which loads only the servers given with `--mcp-config`. Give no `--mcp-config` (or one that lists no servers, such as `--mcp-config '{"mcpServers":{}}'`) and the run has no MCP tools at all.
+
 For a run you leave alone, put these settings in a file of their own, for example `~/.surrogent/unattended-settings.json`, so they apply only to sessions you start with it. Replace `/Users/you` with your home folder: write the absolute path, because Claude Code may not expand `~` in `additionalDirectories`.
 
 ```json
@@ -77,10 +79,14 @@ Then start the session with it, and set `SURROGENT_CHECKS_APPROVED=1` to skip th
 
 ```
 mkdir -p ~/.surrogent/runs
-SURROGENT_CHECKS_APPROVED=1 claude --settings ~/.surrogent/unattended-settings.json --add-dir ~/.surrogent/runs
+SURROGENT_CHECKS_APPROVED=1 claude --settings ~/.surrogent/unattended-settings.json --add-dir ~/.surrogent/runs --strict-mcp-config
 ```
 
-and run `/surrogent <your task>` in it. Or run it headless, `claude -p "Use the surrogent skill to <your task>"` with the same variable and flags; the run then ends at the first question it would have asked you.
+and run `/surrogent <your task>` in it. Or run it headless with the same variable and flags; the run then ends at the first question it would have asked you:
+
+```
+SURROGENT_CHECKS_APPROVED=1 claude -p "Use the surrogent skill to <your task>" --settings ~/.surrogent/unattended-settings.json --add-dir ~/.surrogent/runs --strict-mcp-config
+```
 
 What these settings mean, so you can decide:
 
@@ -88,6 +94,7 @@ What these settings mean, so you can decide:
 - `"Read"` allows reading any file without asking; with `"Bash"` allowed, `cat` could do that anyway. `Edit(...)` rules, which also cover the Write tool, allow changes only in the run folders and the lessons folder.
 - The `ask` rules make Claude Code ask before common outward commands even though Bash is allowed. Claude Code matches each rule as a command prefix with `*` as a wildcard (the syntax `claude --help` shows, `Bash(git *)`), so a differently spelled command, such as `git -C <dir> push`, may not match. The skill runs git through its `safe-git.sh` wrapper (see "Security limits"), so its push command starts with that script's path; the `*safe-git.sh* push *` rule is meant for it, but a rule that starts with a wildcard has not been tested. They are a second net, not the guarantee: the skill itself runs no outward action without your yes to that exact item.
 - The `deny` rules keep the agent from removing, moving, overwriting or editing a `needs-owner` marker (see "Security limits"), so a stopped run stays stopped until you look. Like the `ask` rules they match command prefixes and wildcards, so a differently spelled command (`/bin/rm`, a path in a variable, `find … -delete`) may slip past them; they are a second net. They have not been tested. If you set `SURROGENT_RUN_DIR` or `SURROGENT_STATE_DIR`, change the Edit and Write paths to match.
+- `--strict-mcp-config` (with no `--mcp-config`, or an empty one) means the session has none of your MCP servers, so it has no MCP tool that could act outward. Leave it out only if the run needs a server, and then list just that one in `--mcp-config`.
 - `SURROGENT_CHECKS_APPROVED=1` means: run each workspace's `checks.sh` without showing it to you first. It covers only those local commands, and the run's `summary.md` says it was used. Every outward action (push, pull request, comment, issue, release) still waits for your explicit yes to that exact item, whatever you set: an unattended run ends with its proposals written to files in the run folder.
 - If you set `SURROGENT_RUN_DIR` to put a run somewhere else, add that folder instead of `~/.surrogent/runs`.
 
@@ -175,12 +182,28 @@ Different work needs different rules. Surrogent merges rules in seven layers. Th
 A profile is a folder under `profiles/<name>/`:
 
 ```
-match.yaml       which work it applies to (repo patterns, local folder globs)
+match.yaml       which work it applies to (repo patterns, local folder globs), and optionally the commit identity
 rules.md         how to behave
 checklist.yaml   extra 10/10 items the grader must check
 ```
 
 Matching is automatic and profiles stack. You can also name a profile on a task.
+
+### Commit identity
+
+Every commit a run makes has the author and committer from the matched profiles, so an employer's email never lands in an open-source repository, or the other way round. A profile sets it in `match.yaml`:
+
+```yaml
+layer: org
+repos: ["example-org/*"]
+folders: ["~/Documents/ExampleOrg/**"]
+identity: { name: "Your Name", email: "you@example.com" }
+```
+
+- **Which one applies.** Among the profiles matched for a task, the most specific layer that sets an identity wins: org, then program, then your personal default in `profiles/_personal/match.yaml` (which holds only `identity`). With no identity anywhere, commits use the repository's own git config. An unknown key in `match.yaml` is an error, so a misspelled `identity` cannot be dropped silently.
+- **Conflicts.** Two matched profiles at the same layer with different identities stop the run (the brain exits 2 naming both); it never picks one.
+- **Overlays.** An overlay profile's identity replaces the public profile's of the same name, and the overlay's `_personal/match.yaml` replaces the public template. The public program profiles set none: put your identity in your overlay.
+- **How it is applied.** `surrogent-brain identity` (or the `identity` field of `surrogent-brain profiles`) prints the resolved identity, or `null`. The skill writes it to `identity.json` in the run folder; `safe-git.sh` passes it as `-c user.name=… -c user.email=…` (and `GIT_AUTHOR_*`/`GIT_COMMITTER_*`) to every git command in the run's worktree, and `record-round.sh` fails the round's `commit-identity` gate if any commit the run made has another author or committer email. The run's commits are every commit reachable from its HEAD except those reachable from the base commit or from a SHA in the run's `upstream-shas.txt`: the remote-tracking refs at the run's start, plus whatever `safe-git.sh` fetches during the run from a real remote (only refs that fetch changed and the `FETCH_HEAD` entries it wrote, so an IDE autofetch beforehand does not matter; never from `.`, a local path or a `file://` URL, and never a SHA that reaches a commit already on a local branch, HEAD or their reflogs). Only these fixed SHAs count, never live refs, so moving a ref cannot hide a commit, and merging or rebasing onto upstream fetched through `safe-git.sh` is fine. `safe-git.sh` adds `--reset-author` to `commit --amend` and re-authors a completed cherry-pick, because plain git keeps the original author for both. Outside a run, `safe-git.sh` also takes `SURROGENT_GIT_NAME` and `SURROGENT_GIT_EMAIL`. The run's `summary.md` states the identity used.
 
 ### Overlays
 

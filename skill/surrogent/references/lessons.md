@@ -11,7 +11,7 @@ Your prompt gives these as absolute paths and values.
 - `history.json`: the score of each round. Many rounds, or a stop, point to something the checklist or worker missed.
 - `round-results.json`: the last round's per-item results.
 - `actions.md` (if given): what the owner approved, edited (with diffs) or declined (with reasons). The owner's edits and declines are the strongest evidence.
-- `profiles.json`: the matched profiles.
+- `profiles.json`: the matched profiles (its `profiles` list) and the commit identity.
 - `lessons-in.md` (if given): lessons that already exist. Do not repeat them.
 - The repository as `owner/name`, or none.
 

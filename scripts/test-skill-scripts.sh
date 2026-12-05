@@ -902,6 +902,87 @@ sga=$(PATH="$tmp/fakegit:$PATH" "$scripts/safe-git.sh" -C /r log -p -1 | tr '\n'
 [ "$sga" = "-C /r $sgoff log --no-ext-diff -p -1 " ] \
   && ok "safe-git.sh: log and show never run an external diff" || bad "safe-git log args: $sga"
 
+# --- safe-git.sh: commit identity ---
+# The identity comes from SURROGENT_GIT_NAME/SURROGENT_GIT_EMAIL, from
+# $SURROGENT_RUN_DIR/identity.json, or from <run>/identity.json when git runs in <run>/worktree.
+# It goes last with the other -c settings, and as GIT_AUTHOR_*/GIT_COMMITTER_*, so neither a
+# user -c nor an environment variable can change it.
+sgid="-c user.name=Dev One -c user.email=dev@example.com"
+sga=$(PATH="$tmp/fakegit:$PATH" SURROGENT_GIT_NAME="Dev One" SURROGENT_GIT_EMAIL=dev@example.com \
+  "$scripts/safe-git.sh" -c user.email=x@example.com -C /r commit -m msg | tr '\n' ' ')
+[ "$sga" = "-c user.email=x@example.com -C /r $sgoff $sgid commit --no-verify -m msg " ] \
+  && ok "safe-git.sh identity: SURROGENT_GIT_NAME/EMAIL become -c user.name/user.email, last before the subcommand" \
+  || bad "safe-git identity env args: $sga"
+set +e; out=$(PATH="$tmp/fakegit:$PATH" SURROGENT_GIT_EMAIL=dev@example.com "$scripts/safe-git.sh" -C /r commit -m msg 2>&1); code=$?; set -e
+[ "$code" -eq 2 ] && [[ "$out" == *SURROGENT_GIT_NAME* ]] && ok "safe-git.sh identity: only one of SURROGENT_GIT_NAME/EMAIL exits 2" \
+  || bad "safe-git identity half env (exit $code): $out"
+idrun="$tmp/idrun"; mkdir -p "$idrun"
+printf '{"name":"Dev One","email":"dev@example.com"}\n' > "$idrun/identity.json"
+sga=$(PATH="$tmp/fakegit:$PATH" SURROGENT_RUN_DIR="$idrun" "$scripts/safe-git.sh" -C /r commit -m msg | tr '\n' ' ')
+[ "$sga" = "-C /r $sgoff $sgid commit --no-verify -m msg " ] \
+  && ok "safe-git.sh identity: read from \$SURROGENT_RUN_DIR/identity.json" || bad "safe-git identity run dir args: $sga"
+# A real commit in <run>/worktree, also from a subfolder, with the repo's own config and
+# GIT_AUTHOR_*/GIT_COMMITTER_* set to other values: author and committer are the identity.
+newrepo "$idrun/worktree"; mkdir -p "$idrun/worktree/sub"
+echo 1 > "$idrun/worktree/sub/f.txt"
+(cd "$idrun/worktree/sub" && GIT_AUTHOR_EMAIL=env@example.com GIT_COMMITTER_EMAIL=env@example.com GIT_AUTHOR_NAME=Env \
+  "$scripts/safe-git.sh" add f.txt && GIT_AUTHOR_EMAIL=env@example.com GIT_COMMITTER_EMAIL=env@example.com GIT_AUTHOR_NAME=Env \
+  "$scripts/safe-git.sh" commit -qm sub) >/dev/null 2>&1 || true
+echo 2 > "$idrun/worktree/a.txt"
+GIT_COMMITTER_NAME=Env "$scripts/safe-git.sh" -c user.email=x@example.com -C "$idrun/worktree" commit -qam top >/dev/null 2>&1 || true
+ids=$(git -C "$idrun/worktree" log -2 --format='%an|%ae|%cn|%ce' | sort -u)
+[ "$(git -C "$idrun/worktree" rev-list --count HEAD)" = 3 ] && [ "$ids" = "Dev One|dev@example.com|Dev One|dev@example.com" ] \
+  && ok "safe-git.sh identity: commits in <run>/worktree (and a subfolder) use <run>/identity.json over repo config and GIT_* env" \
+  || bad "safe-git identity worktree commits: $ids ($(git -C "$idrun/worktree" rev-list --count HEAD) commits)"
+echo null > "$idrun/identity.json"; echo 3 > "$idrun/worktree/a.txt"
+"$scripts/safe-git.sh" -C "$idrun/worktree" commit -qam none >/dev/null 2>&1 || true
+[ "$(git -C "$idrun/worktree" log -1 --format='%ae|%ce')" = "t@example.com|t@example.com" ] \
+  && ok "safe-git.sh identity: identity.json null leaves the repo's own git config" \
+  || bad "safe-git identity null: $(git -C "$idrun/worktree" log -1 --format='%ae|%ce')"
+printf '{"name":"Dev One"}\n' > "$idrun/identity.json"; echo 4 > "$idrun/worktree/a.txt"; h0=$(git -C "$idrun/worktree" rev-parse HEAD)
+set +e; out=$("$scripts/safe-git.sh" -C "$idrun/worktree" commit -qam bad 2>&1); code=$?; set -e
+[ "$code" -eq 2 ] && [ "$(git -C "$idrun/worktree" rev-parse HEAD)" = "$h0" ] && [[ "$out" == *identity.json* ]] \
+  && ok "safe-git.sh identity: a malformed identity.json exits 2 and commits nothing" || bad "safe-git identity malformed (exit $code): $out"
+printf '{"name":"Dev One","email":"dev@example.com"}\n' > "$idrun/identity.json"
+set +e; out=$(SURROGENT_GIT_NAME="Dev One" SURROGENT_GIT_EMAIL=other@example.com "$scripts/safe-git.sh" -C "$idrun/worktree" commit -qam conflict 2>&1); code=$?; set -e
+[ "$code" -eq 2 ] && [ "$(git -C "$idrun/worktree" rev-parse HEAD)" = "$h0" ] && [[ "$out" == *other@example.com* ]] \
+  && ok "safe-git.sh identity: env and identity.json that disagree exit 2 and commit nothing" || bad "safe-git identity conflict (exit $code): $out"
+git -C "$idrun/worktree" checkout -q -- a.txt
+# Amend and cherry-pick of someone else's commit: git keeps that author unless told
+# otherwise, so safe-git.sh adds --reset-author to commit --amend (and -C/-c) and re-authors
+# the commits a completed cherry-pick made.
+sga=$(PATH="$tmp/fakegit:$PATH" SURROGENT_GIT_NAME="Dev One" SURROGENT_GIT_EMAIL=dev@example.com \
+  "$scripts/safe-git.sh" -C /r commit --amend --no-edit | tr '\n' ' ')
+[ "$sga" = "-C /r $sgoff $sgid commit --no-verify --reset-author --amend --no-edit " ] \
+  && ok "safe-git.sh identity: commit --amend gets --reset-author" || bad "safe-git amend args: $sga"
+sga=$(PATH="$tmp/fakegit:$PATH" SURROGENT_GIT_NAME="Dev One" SURROGENT_GIT_EMAIL=dev@example.com \
+  "$scripts/safe-git.sh" -C /r commit --amend --author="X <x@example.com>" --no-edit | tr '\n' ' ')
+sgb=$(PATH="$tmp/fakegit:$PATH" "$scripts/safe-git.sh" -C /r commit --amend --no-edit | tr '\n' ' ')
+[ "$sga" = "-C /r $sgoff $sgid commit --no-verify --amend --author=X <x@example.com> --no-edit " ] \
+  && [ "$sgb" = "-C /r $sgoff commit --no-verify --amend --no-edit " ] \
+  && ok "safe-git.sh identity: no --reset-author with an explicit --author, or without an identity" || bad "safe-git amend args: $sga / $sgb"
+idw="$idrun/worktree"; ibr=$(git -C "$idw" symbolic-ref --short HEAD)
+echo 5 > "$idw/a.txt"; GIT_AUTHOR_EMAIL=other@example.com GIT_AUTHOR_NAME=Other git -C "$idw" commit -qam theirs
+"$scripts/safe-git.sh" -C "$idw" commit -q --amend --no-edit >/dev/null 2>&1 || true
+[ "$(git -C "$idw" log -1 --format='%an|%ae|%ce|%s')" = "Dev One|dev@example.com|dev@example.com|theirs" ] \
+  && ok "safe-git.sh identity: amending someone else's commit makes the identity its author" \
+  || bad "safe-git amend author: $(git -C "$idw" log -1 --format='%an|%ae|%ce|%s')"
+git -C "$idw" checkout -qb picks-from
+# Messages kept byte for byte, trailing spaces and blank lines included.
+for i in 1 2; do echo "p$i" > "$idw/p$i.txt"; git -C "$idw" add "p$i.txt"
+  printf 'pick %s  \n\n\nbody\t\n# not a comment\n\n' "$i" > "$tmp/pickmsg"
+  GIT_AUTHOR_EMAIL=other@example.com GIT_AUTHOR_NAME=Other git -C "$idw" commit -q --cleanup=verbatim -F "$tmp/pickmsg"; done
+msgof() { git -C "$idw" cat-file commit "$1" | LC_ALL=C sed '1,/^$/d' | od -c; }
+git -C "$idw" checkout -q "$ibr"; h0=$(git -C "$idw" rev-parse HEAD)
+set +e; "$scripts/safe-git.sh" -C "$idw" cherry-pick picks-from~1 picks-from >/dev/null 2>&1; code=$?; set -e
+picked=$(git -C "$idw" log --format='%an|%ae|%ce' "$h0..HEAD" | tr '\n' ';')
+[ "$code" -eq 0 ] && [ "$picked" = "Dev One|dev@example.com|dev@example.com;Dev One|dev@example.com|dev@example.com;" ] \
+  && [ "$(git -C "$idw" rev-parse "HEAD^{tree}")" = "$(git -C "$idw" rev-parse "picks-from^{tree}")" ] \
+  && [ -z "$(git -C "$idw" status --porcelain)" ] \
+  && [ "$(msgof HEAD)" = "$(msgof picks-from)" ] && [ "$(msgof HEAD~1)" = "$(msgof picks-from~1)" ] \
+  && ok "safe-git.sh identity: a cherry-pick of someone else's commits makes the identity their author (same trees, byte-equal messages)" \
+  || bad "safe-git cherry-pick (exit $code): $picked"
+
 # --- process group: nothing a check starts outlives run-checks.sh ---
 # The check leaves two background sleeps (one ignoring TERM) and exits. Both must be gone
 # when run-checks.sh returns, and when run-checks.sh itself is stopped with TERM.
@@ -1217,7 +1298,7 @@ brain="$tmp/brain"
 printf '#!/bin/sh\nexec node %q "$@"\n' "$cli" > "$brain"; chmod +x "$brain"
 export SURROGENT_BRAIN="$brain"
 run="$tmp/run"
-score() { mkdir -p "$run/rounds/$1"; printf '{"score":%s,"gatesPassed":%s,"failed":[],"missing":[]}\n' "$2" "$3" > "$run/rounds/$1/round-score.json"; }
+score() { mkdir -p "$run/rounds/$1"; [ -e "$run/identity.json" ] || echo null > "$run/identity.json"; printf '{"score":%s,"gatesPassed":%s,"failed":[],"missing":[]}\n' "$2" "$3" > "$run/rounds/$1/round-score.json"; }
 decision() { field "$(cat "$run/history.json")" "j[j.length-1].decision.action + '/' + j[j.length-1].decision.reason"; }
 
 score 1 4 false
@@ -1242,14 +1323,14 @@ set +e; "$scripts/record-round.sh" "$run" 3 >/dev/null; code=$?; set -e
 
 # No test command: the checks-pass gate fails with that reason, and the run stops for the
 # owner after the first round instead of looping to a plateau.
-rm -rf "$run"; mkdir -p "$run/rounds/1"
+rm -rf "$run"; mkdir -p "$run/rounds/1"; echo null > "$run/identity.json"
 printf '{"score":6,"gatesPassed":false,"failed":[{"id":"checks-pass","pass":false,"reason":"no test command"}],"missing":[]}\n' \
   > "$run/rounds/1/round-score.json"
 set +e; out=$("$scripts/record-round.sh" "$run" 1); code=$?; set -e
 [ "$code" -eq 1 ] && [ "$(decision)" = "stop/needs-owner" ] && ok "record-round: no test command stops at once (needs owner)" \
   || bad "record-round no test command (exit $code): $out"
 
-rm -rf "$run"; mkdir -p "$run/rounds/1"
+rm -rf "$run"; mkdir -p "$run/rounds/1"; echo null > "$run/identity.json"
 printf '{"score":6,"gatesPassed":false,"failed":[{"id":"checks-pass","pass":false,"reason":"checks changed git hooks — needs owner"}],"missing":[]}\n' \
   > "$run/rounds/1/round-score.json"
 set +e; out=$("$scripts/record-round.sh" "$run" 1); code=$?; set -e
@@ -1257,7 +1338,7 @@ set +e; out=$("$scripts/record-round.sh" "$run" 1); code=$?; set -e
   || bad "record-round changed hooks (exit $code): $out"
 
 # A needs-owner marker forces the stop whatever the grader wrote, even after a 10.
-rm -rf "$run"; mkdir -p "$run/rounds/1"
+rm -rf "$run"; mkdir -p "$run/rounds/1"; echo null > "$run/identity.json"
 printf '{"score":6,"gatesPassed":false,"failed":[{"id":"checks-pass","pass":false,"reason":"lint fails"}],"missing":[]}\n' \
   > "$run/rounds/1/round-score.json"
 echo "checks changed git hooks — needs owner" > "$run/needs-owner"
@@ -1279,6 +1360,182 @@ set +e; out=$("$scripts/record-round.sh" "$run" 1 2>/dev/null); code=$?; set -e
 
 set +e; out=$("$scripts/record-round.sh" "$run" 9 2>&1); code=$?; set -e
 [ "$code" -eq 2 ] && ok "record-round: missing round-score exits 2" || bad "record-round missing (exit $code): $out"
+
+# Commit identity: with identity.json set, every commit since base.txt in <run>/worktree must
+# have that author and committer email, or the round fails a gate (commit-identity) whatever
+# the grader wrote. identity.json must exist (null for none). A new run folder: the
+# state-folder marker above is keyed by the old <run>/worktree.
+run="$tmp/run-identity"; score 1 10 true; rm "$run/identity.json"
+set +e; out=$("$scripts/record-round.sh" "$run" 1 2>&1); code=$?; set -e
+[ "$code" -eq 2 ] && [[ "$out" == *identity.json* ]] && ok "record-round: a missing identity.json exits 2" \
+  || bad "record-round missing identity (exit $code): $out"
+printf '{"name":"Dev One","email":"dev@example.com"}\n' > "$run/identity.json"
+set +e; out=$("$scripts/record-round.sh" "$run" 1 2>&1); code=$?; set -e
+[ "$code" -eq 2 ] && [[ "$out" == *worktree* ]] && ok "record-round: an identity without <run>/worktree and base.txt to check exits 2" \
+  || bad "record-round identity without worktree (exit $code): $out"
+newrepo "$run/worktree"; git -C "$run/worktree" rev-parse HEAD > "$run/base.txt"   # base commit by t@example.com: not checked
+set +e; out=$("$scripts/record-round.sh" "$run" 1 2>&1); code=$?; set -e
+[ "$code" -eq 2 ] && [[ "$out" == *upstream-shas.txt* ]] && ok "record-round: an identity without upstream-shas.txt exits 2" \
+  || bad "record-round missing upstream-shas (exit $code): $out"
+cp "$run/base.txt" "$run/upstream-shas.txt"
+echo 1 > "$run/worktree/a.txt"; "$scripts/safe-git.sh" -C "$run/worktree" commit -qam one >/dev/null
+set +e; out=$("$scripts/record-round.sh" "$run" 1); code=$?; set -e
+[ "$code" -eq 0 ] && [ "$(decision)" = "finish/ten" ] && ok "record-round: commits with the identity's email finish" \
+  || bad "record-round identity match (exit $code): $out"
+good=$(git -C "$run/worktree" rev-parse HEAD)
+echo 2 > "$run/worktree/a.txt"; git -C "$run/worktree" commit -qam two   # the repo's own t@example.com
+set +e; out=$("$scripts/record-round.sh" "$run" 1 2>/dev/null); code=$?; set -e
+rs=$(cat "$run/rounds/1/round-score.json")
+[ "$code" -eq 1 ] && [ "$(decision)" != "finish/ten" ] && [ "$(field "$rs" j.gatesPassed)" = false ] \
+  && [ "$(field "$rs" 'j.score <= 6')" = true ] \
+  && [ "$(field "$rs" 'j.failed.filter(f=>f.id==="commit-identity").length')" = 1 ] \
+  && [ "$(field "$rs" 'j.failed.find(f=>f.id==="commit-identity").reason.includes("t@example.com")')" = true ] \
+  && [ "$(field "$(cat "$run/history.json")" 'j[j.length-1].gatesPassed')" = false ] \
+  && ok "record-round: a commit with another author email fails the commit-identity gate, even after a 10" \
+  || bad "record-round identity mismatch (exit $code): $out; $rs"
+# Committer only: the author is right, the committer is not.
+git -C "$run/worktree" reset -q --hard "$good"; echo 3 > "$run/worktree/a.txt"
+git -C "$run/worktree" -c user.email=dev@example.com -c user.name="Dev One" add a.txt
+GIT_AUTHOR_NAME="Dev One" GIT_AUTHOR_EMAIL=dev@example.com git -C "$run/worktree" commit -qm three
+set +e; out=$("$scripts/record-round.sh" "$run" 1 2>/dev/null); code=$?; set -e
+rs=$(cat "$run/rounds/1/round-score.json")
+[ "$code" -eq 1 ] && [ "$(field "$rs" 'j.failed.filter(f=>f.id==="commit-identity").length')" = 1 ] \
+  && [ "$(field "$rs" 'j.failed.find(f=>f.id==="commit-identity").reason.includes("committer t@example.com")')" = true ] \
+  && ok "record-round: a commit with the right author but another committer email fails too (recorded once on re-record)" \
+  || bad "record-round identity committer (exit $code): $out; $rs"
+# Fixed and recorded again: the brain's own score comes back.
+git -C "$run/worktree" reset -q --hard "$good"
+set +e; out=$("$scripts/record-round.sh" "$run" 1); code=$?; set -e
+rs=$(cat "$run/rounds/1/round-score.json")
+[ "$code" -eq 0 ] && [ "$(decision)" = "finish/ten" ] && [ "$(field "$rs" 'j.score === 10 && j.gatesPassed && j.failed.length === 0')" = true ] \
+  && ok "record-round: once the commits are fixed, re-recording restores the round's own score" \
+  || bad "record-round identity restore (exit $code): $out; $rs"
+
+# Only commits the run made are checked: everything reachable from HEAD, minus what is
+# reachable from base.txt or from a SHA in upstream-shas.txt (the remote-tracking refs at the
+# run's start, plus what safe-git.sh fetched during the run). No live ref counts, so moving a
+# ref hides nothing, and side-branch commits merged with --no-ff are checked too.
+run="$tmp/run-identity-upstream"; score 1 10 true
+printf '{"name":"Dev One","email":"dev@example.com"}\n' > "$run/identity.json"
+uw="$run/worktree"; newrepo "$uw"; git -C "$uw" rev-parse HEAD > "$run/base.txt"
+ubase=$(git -C "$uw" symbolic-ref --short HEAD)
+# The upstream is served through the ext:: transport, offline: safe-git.sh records nothing
+# fetched from ".", a local path or a file:// URL.
+upsrc="$tmp/upstream-src"; git clone -q "$uw" "$upsrc"
+git -C "$uw" config protocol.ext.allow always; git -C "$uw" remote add origin "ext::git %s $upsrc"
+git -C "$uw" fetch -q origin
+{ cat "$run/base.txt"; git -C "$uw" for-each-ref --format='%(objectname)' refs/remotes; } > "$run/upstream-shas.txt"   # SKILL.md step 5
+for i in 1 2; do echo "u$i" > "$upsrc/u$i.txt"; git -C "$upsrc" add "u$i.txt"
+  GIT_AUTHOR_EMAIL=other@example.com GIT_COMMITTER_EMAIL=other@example.com git -C "$upsrc" commit -qm "up $i"; done
+git -C "$uw" checkout -qb work
+echo w > "$uw/w.txt"; "$scripts/safe-git.sh" -C "$uw" add w.txt; "$scripts/safe-git.sh" -C "$uw" commit -qm mine
+w1=$(git -C "$uw" rev-parse HEAD)
+"$scripts/safe-git.sh" -C "$uw" fetch -q origin
+up="origin/$ubase"; upsha=$(git -C "$uw" rev-parse "$up")
+grep -qx "$upsha" "$run/upstream-shas.txt" && ok "safe-git.sh: a fetch during a run adds the fetched remote-tracking SHAs to upstream-shas.txt" \
+  || bad "safe-git fetch snapshot: $(cat "$run/upstream-shas.txt")"
+"$scripts/safe-git.sh" -C "$uw" merge -q --no-ff -m "merge up" "$up" >/dev/null
+set +e; out=$("$scripts/record-round.sh" "$run" 1); code=$?; set -e
+[ "$code" -eq 0 ] && [ "$(decision)" = "finish/ten" ] \
+  && ok "record-round: merging upstream fetched through safe-git.sh (other authors' commits) passes" || bad "record-round upstream merge (exit $code): $out"
+git -C "$uw" reset -q --hard "$w1"; git -C "$uw" merge -q --no-ff -m "plain merge" "$up"   # the merge commit as t@example.com
+set +e; out=$("$scripts/record-round.sh" "$run" 1 2>/dev/null); code=$?; set -e
+rs=$(cat "$run/rounds/1/round-score.json")
+[ "$code" -eq 1 ] && [ "$(field "$rs" 'j.failed.filter(f=>f.id==="commit-identity").length')" = 1 ] \
+  && [ "$(field "$rs" 'j.failed.find(f=>f.id==="commit-identity").reason.includes("author t@example.com")')" = true ] \
+  && [ "$(field "$rs" 'j.failed.find(f=>f.id==="commit-identity").reason.includes("other@example.com")')" = false ] \
+  && ok "record-round: a merge commit made with another identity still fails (the merged upstream commits do not)" \
+  || bad "record-round wrong merge commit (exit $code): $rs"
+git -C "$uw" reset -q --hard "$(cat "$run/base.txt")"; echo w2 > "$uw/w.txt"; git -C "$uw" add w.txt; git -C "$uw" commit -qm "mine, wrong"
+"$scripts/safe-git.sh" -C "$uw" merge -q --no-ff -m "merge up" "$up" >/dev/null
+set +e; out=$("$scripts/record-round.sh" "$run" 1 2>/dev/null); code=$?; set -e
+rs=$(cat "$run/rounds/1/round-score.json")
+[ "$code" -eq 1 ] && [ "$(field "$rs" 'j.failed.find(f=>f.id==="commit-identity").reason.split("(author").length')" = 2 ] \
+  && ok "record-round: a run commit with another author still fails after merging upstream" \
+  || bad "record-round wrong run commit before merge (exit $code): $rs"
+# Moving refs hides nothing: neither a remote-tracking ref nor the start branch set to HEAD.
+wrong=$(git -C "$uw" rev-parse --short HEAD~1)
+git -C "$uw" update-ref refs/remotes/origin/hide HEAD; git -C "$uw" update-ref "refs/heads/$ubase" HEAD
+set +e; out=$("$scripts/record-round.sh" "$run" 1 2>/dev/null); code=$?; set -e
+rs=$(cat "$run/rounds/1/round-score.json")
+[ "$code" -eq 1 ] && [ "$(field "$rs" "j.failed.find(f=>f.id==='commit-identity').reason.includes('$wrong')")" = true ] \
+  && ok "record-round: update-ref of a remote-tracking ref and of the start branch to HEAD does not hide a wrong commit" \
+  || bad "record-round moved refs (exit $code): $rs"
+git -C "$uw" update-ref -d refs/remotes/origin/hide; git -C "$uw" update-ref "refs/heads/$ubase" "$(cat "$run/base.txt")"
+# Nor does a fetch from the repository itself: those SHAs hold the run's own commits.
+"$scripts/safe-git.sh" -C "$uw" fetch -q . HEAD:refs/remotes/self/x >/dev/null 2>&1 || true
+set +e; out=$("$scripts/record-round.sh" "$run" 1 2>/dev/null); code=$?; set -e
+! grep -qx "$(git -C "$uw" rev-parse HEAD)" "$run/upstream-shas.txt" && [ "$code" -eq 1 ] \
+  && ok "record-round: a safe-git.sh fetch from the repository itself adds no SHA holding the run's commits" \
+  || bad "record-round self fetch (exit $code): $(cat "$run/upstream-shas.txt")"
+git -C "$uw" update-ref -d refs/remotes/self/x
+# A local side branch with a wrong-author commit, merged with --no-ff by the right identity.
+git -C "$uw" reset -q --hard "$w1"; git -C "$uw" checkout -qb side
+echo s > "$uw/s.txt"; git -C "$uw" add s.txt; git -C "$uw" commit -qm "side, wrong"; side=$(git -C "$uw" rev-parse --short HEAD)
+git -C "$uw" checkout -q work; "$scripts/safe-git.sh" -C "$uw" merge -q --no-ff -m "merge side" side >/dev/null
+set +e; out=$("$scripts/record-round.sh" "$run" 1 2>/dev/null); code=$?; set -e
+rs=$(cat "$run/rounds/1/round-score.json")
+[ "$code" -eq 1 ] && [ "$(field "$rs" "j.failed.find(f=>f.id==='commit-identity').reason.includes('$side')")" = true ] \
+  && ok "record-round: a --no-ff merge of a local side branch with a wrong-author commit fails" \
+  || bad "record-round side branch (exit $code): $rs"
+# Rebase onto upstream fetched through safe-git.sh.
+git -C "$uw" reset -q --hard "$w1"; "$scripts/safe-git.sh" -C "$uw" rebase -q "$up" >/dev/null 2>&1
+[ "$(git -C "$uw" rev-list --count "$(cat "$run/base.txt")..HEAD")" = 3 ] || bad "rebase setup: $(git -C "$uw" log --oneline)"
+set +e; out=$("$scripts/record-round.sh" "$run" 1); code=$?; set -e
+[ "$code" -eq 0 ] && [ "$(decision)" = "finish/ten" ] \
+  && ok "record-round: a rebase onto upstream fetched through safe-git.sh (others' commits under the run's) passes" || bad "record-round rebase (exit $code): $out"
+# Repro A: a local side branch fetched as if it were upstream (`fetch . side:refs/remotes/..`)
+# records nothing (a local source), so merging it still flags its wrong-author commit.
+# side2 starts at the base, so it shares no commit with the run's line before the merge.
+git -C "$uw" reset -q --hard "$w1"; git -C "$uw" checkout -qb side2 "$(cat "$run/base.txt")"
+echo s2 > "$uw/s2.txt"; git -C "$uw" add s2.txt; git -C "$uw" commit -qm "side2, wrong"
+s2=$(git -C "$uw" rev-parse HEAD); s2s=$(git -C "$uw" rev-parse --short HEAD); git -C "$uw" checkout -q work
+out=$("$scripts/safe-git.sh" -C "$uw" fetch -q . side2:refs/remotes/x/y 2>&1) || true
+"$scripts/safe-git.sh" -C "$uw" merge -q --no-ff -m "merge side2" side2 >/dev/null
+set +e; "$scripts/record-round.sh" "$run" 1 >/dev/null 2>&1; code=$?; set -e
+rs=$(cat "$run/rounds/1/round-score.json")
+! grep -qx "$s2" "$run/upstream-shas.txt" && [[ "$out" == *"nothing recorded"* ]] && [ "$code" -eq 1 ] \
+  && [ "$(field "$rs" "j.failed.find(f=>f.id==='commit-identity').reason.includes('$s2s')")" = true ] \
+  && ok "safe-git.sh: a fetch from a local source records nothing; merging that branch still fails the gate (repro A)" \
+  || bad "repro A (exit $code): $out; $(cat "$run/upstream-shas.txt")"
+git -C "$uw" update-ref -d refs/remotes/x/y
+# Repro B: a remote-tracking ref pointed at the side branch, then a benign fetch: only refs the
+# fetch changed are candidates, so the planted one is not recorded.
+git -C "$uw" update-ref refs/remotes/o/z side2
+"$scripts/safe-git.sh" -C "$uw" fetch -q origin >/dev/null 2>&1 || true
+set +e; "$scripts/record-round.sh" "$run" 1 >/dev/null 2>&1; code=$?; set -e
+! grep -qx "$s2" "$run/upstream-shas.txt" && [ "$code" -eq 1 ] \
+  && ok "safe-git.sh: a planted remote-tracking ref is not recorded by a later fetch; the gate still fails (repro B)" \
+  || bad "repro B (exit $code): $(cat "$run/upstream-shas.txt")"
+git -C "$uw" update-ref -d refs/remotes/o/z
+# A real remote that serves a commit from local history (here the side branch pushed there):
+# the fetched ref changed, but it reaches a local commit not covered by the snapshot.
+git -C "$uw" push -q "$upsrc" side2:refs/heads/leak
+"$scripts/safe-git.sh" -C "$uw" fetch -q origin >/dev/null 2>&1 || true
+set +e; "$scripts/record-round.sh" "$run" 1 >/dev/null 2>&1; code=$?; set -e
+[ "$(git -C "$uw" rev-parse -q --verify refs/remotes/origin/leak)" = "$s2" ] && ! grep -qx "$s2" "$run/upstream-shas.txt" && [ "$code" -eq 1 ] \
+  && ok "safe-git.sh: a fetched SHA that is in local history is not recorded; the gate still fails" \
+  || bad "local-history fetch (exit $code): $(cat "$run/upstream-shas.txt")"
+git -C "$upsrc" branch -q -D leak
+# A multi-ref fetch into FETCH_HEAD only: every entry is recorded.
+for b in ma mb; do git -C "$upsrc" checkout -q -b "$b" "$ubase"; echo "$b" > "$upsrc/$b.txt"; git -C "$upsrc" add "$b.txt"
+  GIT_AUTHOR_EMAIL=other@example.com GIT_COMMITTER_EMAIL=other@example.com git -C "$upsrc" commit -qm "$b"; done
+git -C "$upsrc" checkout -q "$ubase"
+"$scripts/safe-git.sh" -C "$uw" fetch -q --refmap= origin refs/heads/ma refs/heads/mb >/dev/null 2>&1 || true
+! git -C "$uw" rev-parse -q --verify refs/remotes/origin/ma >/dev/null && grep -qx "$(git -C "$upsrc" rev-parse ma)" "$run/upstream-shas.txt" && grep -qx "$(git -C "$upsrc" rev-parse mb)" "$run/upstream-shas.txt" \
+  && ok "safe-git.sh: a multi-ref fetch records every FETCH_HEAD entry" || bad "multi-ref FETCH_HEAD: $(cat "$run/upstream-shas.txt")"
+# An IDE autofetch (plain git, outside safe-git.sh) moves origin's ref mid-run; a safe-git.sh
+# fetch of the same upstream afterwards still records it (from FETCH_HEAD; remote-tracking
+# reflogs are not local history), so a rebase onto it passes.
+echo u3 > "$upsrc/u3.txt"; git -C "$upsrc" add u3.txt
+GIT_AUTHOR_EMAIL=other@example.com GIT_COMMITTER_EMAIL=other@example.com git -C "$upsrc" commit -qm "up 3"
+git -C "$uw" fetch -q origin
+"$scripts/safe-git.sh" -C "$uw" fetch -q origin >/dev/null 2>&1 || true
+git -C "$uw" reset -q --hard "$w1"; "$scripts/safe-git.sh" -C "$uw" rebase -q "$up" >/dev/null 2>&1
+set +e; out=$("$scripts/record-round.sh" "$run" 1); code=$?; set -e
+grep -qx "$(git -C "$upsrc" rev-parse HEAD)" "$run/upstream-shas.txt" && [ "$code" -eq 0 ] && [ "$(decision)" = "finish/ten" ] \
+  && ok "safe-git.sh: after an IDE fetch outside it, a fetch of the same upstream still records it; the rebase passes" \
+  || bad "IDE autofetch (exit $code): $out; $(cat "$run/upstream-shas.txt")"
 
 echo "$pass passed, $failn failed"
 [ "$failn" -eq 0 ]
