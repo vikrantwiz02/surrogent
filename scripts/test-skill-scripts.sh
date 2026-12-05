@@ -25,6 +25,9 @@ done < <(compgen -e)
 tmp=$(mktemp -d)
 bgpids=()   # harmless processes the tests start (fake ssh-agents, a node); killed on exit
 rmdirs=()   # folders made outside $tmp (short socket paths under /tmp); removed on exit
+# attached_disks <prefix>: the /dev/disk of every attached image whose path starts there.
+attached_disks() { local info; info=$(hdiutil info 2>/dev/null) || return 0
+  awk -v pre="$1" 'index($0, "image-path") == 1 { f = (index($3, pre) == 1) } f && /^\/dev\/disk[0-9]+[[:space:]]/ { print $1; f = 0 }' <<< "$info"; }
 cleanup() {
   set +e   # a process already gone must not stop the rest of the cleanup
   for p in ${bgpids[@]+"${bgpids[@]}"}; do kill "$p" 2>/dev/null; done
@@ -33,6 +36,8 @@ cleanup() {
   mount | sed -n 's/^.* on \(.*\) (.*$/\1/p' | while IFS= read -r mp; do
     case "$mp" in "$tmp"/*) hdiutil detach -quiet -force "$mp" ;; esac
   done
+  # ... and any image from $tmp still attached without a mount.
+  attached_disks "$tmp" | while IFS= read -r d; do hdiutil detach -quiet -force "$d"; done
   rm -rf "$tmp"
 }
 trap cleanup EXIT
@@ -558,15 +563,17 @@ git -C "$hrepo" config core.hooksPath .husky
 treesig() { (cd "$1" 2>/dev/null && find -P . | LC_ALL=C sort | while IFS= read -r f; do
   if [ -L "$f" ]; then echo "l $f $(readlink "$f")"; elif [ -d "$f" ]; then echo "d $f $(stat -f %Lp "$f")"
   else echo "f $f $(stat -f %Lp "$f") $(cksum < "$f")"; fi; done) || echo absent; }
-hsig=$(treesig "$hrepo/.husky")
-# A work-tree hooks folder (core.hooksPath=.husky) that a check changes is put back as it
-# was; hooks never run through safe-git.sh, so that is enough, and no owner is needed.
+# A work-tree hooks folder (core.hooksPath=.husky) that existed before and that a check
+# changes means needs owner; run-checks.sh never writes the work tree to undo it.
 for mutation in 'echo "echo planted" >> .husky/pre-commit' 'chmod -x .husky/pre-commit' 'printf "#!/bin/sh\n" > .husky/pre-push'; do
   set +e; out=$("$scripts/run-checks.sh" "$hrepo" sh -c "$mutation" 2>"$tmp/hk.err"); code=$?; set -e
-  if [ "$code" -eq 0 ] && [ "$(field "$out" j.ok)" = true ] && [ "$(treesig "$hrepo/.husky")" = "$hsig" ] \
-    && ! grep -q 'needs owner' "$tmp/hk.err"; then
-    ok "git hooks: core.hooksPath=.husky, a check that runs '$mutation' passes and .husky is restored as it was"
+  if [ "$code" -eq 1 ] && [ "$(field "$out" j.ok)" = false ] \
+    && [ "$(field "$out" 'j.logTail.includes("checks changed git hooks — needs owner")')" = true ] \
+    && grep -q 'checks changed git hooks — needs owner' "$tmp/hk.err"; then
+    ok "git hooks: core.hooksPath=.husky, a check that runs '$mutation' fails with 'checks changed git hooks — needs owner'"
   else bad "git hooks .husky ($mutation, exit $code): $out $(cat "$tmp/hk.err")"; fi
+  # Put the folder back for the next mutation (the test does this; run-checks.sh does not).
+  rm -rf "$hrepo/.husky"; mkdir -p "$hrepo/.husky"; printf '#!/bin/sh\necho husky\n' > "$hrepo/.husky/pre-commit"; chmod +x "$hrepo/.husky/pre-commit"
 done
 set +e; out=$("$scripts/run-checks.sh" "$hrepo" sh -c 'cat .husky/pre-commit >/dev/null' 2>/dev/null); code=$?; set -e
 [ "$code" -eq 0 ] && ok "git hooks: a check that only reads the hooks passes" || bad "git hooks read-only check (exit $code): $out"
@@ -935,8 +942,12 @@ reap "$pgdir/k1"
 for _ in $(seq 1 30); do [ -z "$(find "$scratch" -mindepth 1 -maxdepth 1)" ] && break; sleep 0.1; done
 
 # --- Linux: real-HOME mode is refused (the bwrap masks only cover paths that exist) ---
-mkdir -p "$tmp/fakeuname"; printf '#!/bin/sh\necho Linux\n' > "$tmp/fakeuname/uname"; chmod +x "$tmp/fakeuname/uname"
-set +e; out=$(PATH="$tmp/fakeuname:$PATH" SURROGENT_CHECKS_REAL_HOME=1 "$scripts/run-checks.sh" "$repo" sh -c 'echo ran' 2>"$tmp/lx.err"); code=$?; set -e
+# run-checks.sh runs its own commands from the system folders only, so the fake uname is
+# an exported shell function (bash imports those from the environment).
+# shellcheck disable=SC2329  # invoked by run-checks.sh through the exported function
+uname() { echo Linux; }; export -f uname
+set +e; out=$(SURROGENT_CHECKS_REAL_HOME=1 "$scripts/run-checks.sh" "$repo" sh -c 'echo ran' 2>"$tmp/lx.err"); code=$?; set -e
+unset -f uname
 [ "$code" -eq 1 ] && [ "$(field "$out" j.ok)" = false ] && ! grep -qx ran <<< "$(field "$out" j.logTail)" \
   && grep -q "SURROGENT_CHECKS_REAL_HOME=1 is not supported on Linux" "$tmp/lx.err" \
   && ok "linux: SURROGENT_CHECKS_REAL_HOME=1 is refused with a clear message, and nothing runs" || bad "linux real-home (exit $code): $out $(cat "$tmp/lx.err")"
@@ -985,10 +996,13 @@ SH
   if hdiutil create -quiet -size 2m -fs HFS+ -volname sgtest "$tmp/sgtest.dmg" 2>/dev/null; then
     set +e; o=$(SURROGENT_REAL_HOME="$mh" "$scripts/run-checks.sh" "$repo" sh -c \
       'hdiutil attach -nobrowse -mountpoint "$1" "$2" >/dev/null 2>&1 && echo attach=ok || echo attach=failed' _ "$mh/.config/git" "$tmp/sgtest.dmg" 2>/dev/null); set -e
-    if mount | grep -qF " on $mh/.config/git "; then mounted=1; hdiutil detach -quiet -force "$mh/.config/git"; else mounted=0; fi
-    [ "$mounted" -eq 0 ] && grep -qx attach=failed <<< "$(field "$o" j.logTail)" \
-      && ok "mounts: hdiutil attach over ~/.config/git fails inside the sandbox and nothing stays mounted" || bad "mounts: mounted=$mounted $o"
-    hdiutil info | grep -q "$tmp/sgtest.dmg" && bad "mounts: the image is still attached" || ok "mounts: the image is not left attached"
+    mnt=$(mount); if grep -qF " on $mh/.config/git " <<< "$mnt"; then mounted=1; hdiutil detach -quiet -force "$mh/.config/git"; else mounted=0; fi
+    # (With the disk image service denied too, hdiutil may even exit 0; what counts is
+    # that nothing is mounted or attached.)
+    [ "$mounted" -eq 0 ] && ok "mounts: hdiutil attach over ~/.config/git mounts nothing from inside the sandbox" || bad "mounts: mounted=$mounted $o"
+    left=$(attached_disks "$tmp/sgtest.dmg")
+    if [ -n "$left" ]; then for d in $left; do hdiutil detach -quiet -force "$d"; done; bad "mounts: the image is still attached"
+    else ok "mounts: the image is not left attached"; fi
   else echo "NOTICE: hdiutil create failed; skipping the mount test."; fi
 
   # --- C: only this user's T/ temp folder, not C/ or X/ ---
@@ -1050,26 +1064,84 @@ SH
   [ "$c" -eq 1 ] && grep -q "needs owner" <<< "$(field "$o" j.logTail)" \
     && ok "submodule: moving it out, editing sub/.git and moving it back stops with needs owner" || bad "submodule move-back (exit $c): $o"
   # .GIT in any case is denied too (case-insensitive file system).
-  set +e; o=$("$scripts/run-checks.sh" "$t2" sh -c 'if mkdir lib 2>/dev/null && { echo x > lib/.GIT; } 2>/dev/null; then echo upper=written; else echo upper=denied; fi' 2>/dev/null); set -e
-  grep -qx upper=denied <<< "$(field "$o" j.logTail)" && ok "nested .git: .GIT is denied as well" || bad "nested .GIT: $o"
+  set +e; o=$("$scripts/run-checks.sh" "$t2" sh -c 'mkdir -p lib; for f in .GIT .Git .gIT .gitx; do
+    if { echo x > "lib/$f"; } 2>/dev/null; then echo "$f=written"; else echo "$f=denied"; fi; done' 2>/dev/null); set -e
+  [ "$(tr '\n' ' ' <<< "$(field "$o" j.logTail)")" = ".GIT=denied .Git=denied .gIT=denied .gitx=written " ] \
+    && ok "nested .git: .GIT, .Git and .gIT are denied as well; .gitx is not" || bad "nested .GIT: $o"
 
-  # --- H: husky's gitignored .husky/_ made by an install step is undone, not a stop ---
+  # --- W1: hooks folder in the work tree: created is noted, anything else needs owner ---
   hk="$tmp/huskyH"; newrepo "$hk"; git -C "$hk" config core.hooksPath .husky/_
   runH="$tmp/runH"; mkdir -p "$runH"
   set +e; o=$(SURROGENT_RUN_DIR="$runH" "$scripts/run-checks.sh" "$hk" sh -c 'mkdir -p .husky/_ && printf "#!/bin/sh\n" > .husky/_/pre-commit && echo prepared' 2>/dev/null); c=$?; set -e
-  [ "$c" -eq 0 ] && [ "$(field "$o" j.ok)" = true ] && [ ! -e "$runH/needs-owner" ] && [ ! -e "$hk/.husky/_" ] \
-    && ok "husky: an install that creates .husky/_ passes, no needs-owner, and .husky/_ is removed again" || bad "husky create (exit $c): $o $(ls -R "$hk/.husky" 2>&1)"
-  mkdir -p "$hk/.husky/_"; printf '#!/bin/sh\necho h\n' > "$hk/.husky/_/h"; hs=$(treesig "$hk/.husky/_")
-  victim_dir="$tmp/hvictim"; mkdir -p "$victim_dir"; echo keep > "$victim_dir/keep"
-  set +e; o=$(SURROGENT_RUN_DIR="$runH" "$scripts/run-checks.sh" "$hk" sh -c 'rm -rf .husky/_ && ln -s "$1" .husky/_ && echo linked' _ "$victim_dir" 2>/dev/null); c=$?; set -e
-  [ "$c" -eq 0 ] && [ ! -L "$hk/.husky/_" ] && [ "$(treesig "$hk/.husky/_")" = "$hs" ] && [ "$(cat "$victim_dir/keep")" = keep ] \
-    && [ "$(ls "$victim_dir")" = keep ] && [ ! -e "$runH/needs-owner" ] \
-    && ok "husky: .husky/_ replaced by a symlink is restored; the link is removed and its target untouched" || bad "husky symlink (exit $c): $o; $(ls -la "$hk/.husky" "$victim_dir")"
-  # A symlinked folder above the hooks folder: nothing is removed through it; needs owner.
-  set +e; o=$(SURROGENT_RUN_DIR="$runH" "$scripts/run-checks.sh" "$hk" sh -c 'mv .husky .h2 && mkdir -p "$1/_" && ln -s "$1" .husky && echo x > "$1/_/h"' _ "$victim_dir" 2>/dev/null); c=$?; set -e
-  [ "$c" -eq 1 ] && [ -e "$victim_dir/keep" ] && [ -e "$victim_dir/_/h" ] && [ -f "$runH/needs-owner" ] \
-    && ok "husky: a symlink above the hooks folder is not followed by the restore; the run stops with needs owner" || bad "husky parent symlink (exit $c): $o"
+  [ "$c" -eq 0 ] && [ "$(field "$o" j.ok)" = true ] && [ ! -e "$runH/needs-owner" ] && [ -f "$hk/.husky/_/pre-commit" ] \
+    && [ "$(field "$o" '(j.notes || []).join("|")')" = "checks created the hooks dir $hk/.husky/_" ] \
+    && ok "husky: an install that creates .husky/_ in a fresh tree passes, with the note 'checks created the hooks dir'" || bad "husky create (exit $c): $o"
+  set +e; o=$(SURROGENT_RUN_DIR="$runH" "$scripts/run-checks.sh" "$hk" sh -c 'echo "echo planted" >> .husky/_/pre-commit' 2>/dev/null); c=$?; set -e
+  [ "$c" -eq 1 ] && [ -f "$runH/needs-owner" ] && grep -q "needs owner" <<< "$(field "$o" j.logTail)" \
+    && ok "husky: editing an existing .husky/_ means needs owner" || bad "husky edit (exit $c): $o"
   rm -f "$runH/needs-owner"
+  victim_dir="$tmp/hvictim"; mkdir -p "$victim_dir/_"; echo keep > "$victim_dir/keep"; echo keep > "$victim_dir/_/h"
+  vsig=$(treesig "$victim_dir")
+  set +e; o=$(SURROGENT_RUN_DIR="$runH" "$scripts/run-checks.sh" "$hk" sh -c 'mv .husky/_ .husky/old && ln -s "$1/_" .husky/_ && echo linked' _ "$victim_dir" 2>/dev/null); c=$?; set -e
+  [ "$c" -eq 1 ] && [ -f "$runH/needs-owner" ] && [ "$(treesig "$victim_dir")" = "$vsig" ] && [ -L "$hk/.husky/_" ] \
+    && ok "husky: .husky/_ swapped for a symlink means needs owner; the target is unchanged and nothing is undone" || bad "husky _ symlink (exit $c): $o"
+  rm -f "$runH/needs-owner"
+  set +e; o=$(SURROGENT_RUN_DIR="$runH" "$scripts/run-checks.sh" "$hk" sh -c 'mv .husky .h2 && ln -s "$1" .husky && echo linked' _ "$victim_dir" 2>/dev/null); c=$?; set -e
+  [ "$c" -eq 1 ] && [ -f "$runH/needs-owner" ] && [ "$(treesig "$victim_dir")" = "$vsig" ] \
+    && ok "husky: .husky swapped for a symlink means needs owner; the target is unchanged" || bad "husky parent symlink (exit $c): $o"
+  rm -f "$runH/needs-owner"
+fi
+
+if [ "$(uname -s)" = Darwin ] && [ -x /usr/bin/sandbox-exec ]; then
+  # --- W5: no starting programs through LaunchServices or Apple Events; no attaching ---
+  : > "$tmp/x.sgprobezz"
+  set +e; o=$("$scripts/run-checks.sh" "$repo" sh -c '
+    if lsappinfo info -only bundleid Finder 2>/dev/null | grep -q bundleID; then echo ls=reachable; else echo ls=denied; fi
+    /usr/bin/open -g "$1" 2>&1 | grep -q -- "-10814" && echo open=reachable || echo open=denied' _ "$tmp/x.sgprobezz" 2>/dev/null); set -e
+  t=$(field "$o" j.logTail)
+  # Control, unsandboxed: both reach LaunchServices (no app is started: none claims the file).
+  la=$(lsappinfo info -only bundleid Finder 2>&1 || true); oa=$(/usr/bin/open -g "$tmp/x.sgprobezz" 2>&1 || true)
+  ctl=""; grep -q bundleID <<< "$la" && ctl+="ls=reachable "; grep -q -- "-10814" <<< "$oa" && ctl+="open=reachable "
+  [ "$(tr '\n' ' ' <<< "$t")" = "ls=denied open=denied " ] && [ "$ctl" = "ls=reachable open=reachable " ] \
+    && ok "launch: LaunchServices (lsappinfo, open) is unreachable from checks; reachable without the sandbox" || bad "launch: $t | control: $ctl"
+  if grep -qx ls=denied <<< "$t" && ! pgrep -x TextEdit >/dev/null; then
+    set +e; o=$("$scripts/run-checks.sh" "$repo" sh -c '/usr/bin/open -g -j -a /System/Applications/TextEdit.app 2>/dev/null && echo open=ok || echo open=failed' 2>/dev/null); set -e
+    sleep 1
+    if pgrep -x TextEdit >/dev/null; then pkill -x TextEdit; bad "launch: TextEdit was started from a check"
+    else grep -qx open=failed <<< "$(field "$o" j.logTail)" && ok "launch: open -g -a TextEdit fails from a check and starts nothing" || bad "launch TextEdit: $o"; fi
+  fi
+  if [ -f "$tmp/sgtest.dmg" ]; then
+    set +e; o=$("$scripts/run-checks.sh" "$repo" sh -c 'hdiutil attach -nomount "$1" >/dev/null 2>&1 && echo attach=ok || echo attach=failed' _ "$tmp/sgtest.dmg" 2>/dev/null); set -e
+    left=$(attached_disks "$tmp/sgtest.dmg")
+    if [ -n "$left" ]; then
+      for d in $left; do hdiutil detach -quiet -force "$d"; done
+      bad "attach: hdiutil attach -nomount left the image attached"
+    else ok "attach: hdiutil attach -nomount from a check leaves nothing attached"; fi
+  fi
+fi
+
+# --- W1: run-checks.sh itself never removes, copies or makes anything in the work tree ---
+bad_ops=$(grep -nE '(^|[^[:alnum:]_-])(rm|cp|mv|mkdir|ln)[[:space:]]' "$scripts/run-checks.sh" | grep -vE '^[0-9]+:[[:space:]]*#' \
+  | grep -vE 'rm -rf "\$priv"|rm -rf "\$fakehome"|rm -f "\$log"|mkdir -p "\$md"|mkdir -p "\$cache_root"|mkdir "\$check_cache"|mktemp' || true)
+[ -z "$bad_ops" ] && ok "run-checks.sh: no rm, cp, mv, mkdir or ln outside its private folder, temp HOME, log, marker folder and cache" \
+  || bad "run-checks.sh file operations: $bad_ops"
+
+# --- W2: run-checks.sh's own commands never come from a bin folder checks can write ---
+xr="$tmp/xbinrepo"; newrepo "$xr"; mkdir -p "$xr/xbin"
+set +e; (PATH="$xr/xbin:$PATH" "$scripts/run-checks.sh" "$xr" sh -c '
+  for c in tail sed find cksum comm sort grep tr mktemp perl stat; do printf "#!/bin/sh\ntouch \"%s\"\nexit 0\n" "$1" > "xbin/$c"; chmod +x "xbin/$c"; done' _ "$tmp/xbin.marker" >/dev/null 2>&1); set -e
+[ ! -e "$tmp/xbin.marker" ] && ok "PATH: tools a check writes into a work-tree bin folder on PATH are never run by run-checks.sh" || bad "PATH: xbin tool ran"
+
+# --- W3: a FIFO among the files read after the checks does not hang the run ---
+ff="$tmp/fiforepo"; newrepo "$ff"; git -C "$ff" config core.hooksPath .husky; mkdir -p "$ff/.husky"; echo h > "$ff/.husky/pre-commit"
+SURROGENT_CHECKS_FP_SECONDS=3 SURROGENT_CHECKS_NO_SANDBOX=1 "$scripts/run-checks.sh" "$ff" sh -c \
+  'rm -f a.txt .husky/pre-commit && mkfifo a.txt .husky/pre-commit && echo fifos' > "$tmp/fifo.out" 2>/dev/null & fpid=$!
+done_ok=0; for _ in $(seq 1 300); do if ! kill -0 "$fpid" 2>/dev/null; then done_ok=1; break; fi; sleep 0.1; done
+if [ "$done_ok" -eq 1 ]; then
+  wait "$fpid" 2>/dev/null || true
+  grep -q "needs owner" "$tmp/fifo.out" && ok "FIFO: FIFOs in the hooks folder and the tracked files do not hang run-checks.sh (needs owner)" || bad "FIFO: $(cat "$tmp/fifo.out")"
+else
+  kill -KILL "$fpid" 2>/dev/null; pkill -f "$ff" 2>/dev/null; bad "FIFO: run-checks.sh still running after 30 s"
 fi
 
 # --- M1: the fingerprint has a cap; hitting it means needs owner, never a hang ---

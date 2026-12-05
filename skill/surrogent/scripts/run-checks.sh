@@ -2,18 +2,25 @@
 # Usage: run-checks.sh <dir> <command...>
 # Runs the command in <dir> and prints one line of JSON:
 #   {"ok":true|false,"exitCode":n,"logTail":"last 80 lines of stdout and stderr",
-#    "changedTracked":["tracked files the command modified", ...]}
+#    "changedTracked":["tracked files the command modified", ...],
+#    "notes":["checks created the hooks dir <path>", ...]}   (notes only when there are any)
 # changedTracked is empty when <dir> is not a git work tree.
 # Exits 0 when the command passed, 1 when it failed or was refused, 2 on bad usage.
 #
-# The rule this script aims at: code from the project (checks, test suites, hooks,
-# package scripts) runs only inside its sandbox, and nothing a check writes makes code
-# run outside it later. On macOS writes are denied by default and the git fingerprints
-# are a second line of defence. What is known not to hold (stage 0; stage 1 replaces all
-# of this with a deny-by-default container or VM): reading is a denylist, so anything
-# not listed below is readable; the network is open; a process that calls setsid can
-# outlive the run (still sandboxed); a nested repository reached through an untracked
-# symlinked folder is not fingerprinted; the Linux sandbox is partial and untested.
+# Threat model (stage 0). This is protection against accidents and a hurdle for an
+# attacker, not a security boundary against hostile project code; running a repository's
+# checks here carries roughly the risk of running its tests by hand. Stage 1 moves checks
+# into a deny-by-default container or VM.
+# Enforced (macOS): credential paths unreadable; writes allowlisted (work tree, temp,
+# the repository's check cache); git dirs and every .git in the work tree read-only; no
+# mounts, disk images, LaunchServices or Apple Events; hooks never run through the
+# agent (safe-git.sh), git changes caught afterwards and recorded in the needs-owner
+# marker. This script never writes, removes or copies anything in the work tree.
+# Not enforced: a process that calls setsid survives the run and can keep changing the
+# work tree afterwards; other macOS services may still start programs outside the
+# sandbox; reads beyond the credential denylist; the network; Linux is partial and
+# untested; a nested repository reached through an untracked symlinked folder is not
+# fingerprinted.
 #
 # Three layers keep checks local. Layers 1 and 2 prevent accidents; layer 3 enforces.
 #
@@ -70,9 +77,11 @@
 #        default ~/.surrogent/check-cache, then a hash of the repository's path). Only
 #        checks, inside this sandbox, ever run what is in it, so poisoning it can only
 #        affect later checks of the same repository. Checked before use (see below).
-#    Never readable or writable: this script's private folder (the log, the JSON tail
-#    and the hooks snapshot), except the log's metadata. No mounting or unmounting
-#    (hdiutil attach over a protected folder) and no preference writes.
+#    Never readable or writable: this script's private folder (the log and the JSON
+#    tail), except the log's metadata. No mounting or unmounting (hdiutil attach over a
+#    protected folder), no preference writes, and no mach-lookup of LaunchServices
+#    (open), Apple Events (osascript) or the disk image and DiskArbitration services
+#    (hdiutil attach -nomount).
 #    The real home is read-only in every mode, its shared caches included (~/.cache,
 #    ~/.npm, ~/.cargo, ~/go/pkg, ~/.m2, ~/.gradle, ~/Library/Caches, ...): the owner's
 #    own tools later run the code in them.
@@ -167,8 +176,10 @@
 #    The command is started through env -i, so neither the sandbox wrapper nor
 #    anything it runs inherits the parent's environment.
 #
-# This script's own PATH, and the checks', keeps only absolute entries, and it runs git
-# and node by the absolute path found at start.
+# The checks get the caller's PATH with only its absolute entries. This script resolves
+# git and node from it once at start (not from a folder checks may write), then runs its
+# own commands with PATH=/usr/bin:/bin:/usr/sbin:/sbin. The checks also get
+# NO_UPDATE_NOTIFIER=1 and npm_config_update_notifier=false.
 #
 # Git. Every git command this script runs itself (outside the sandbox) has
 # core.fsmonitor off, and status, ls-files and hash-object also run with
@@ -184,11 +195,12 @@
 # and every entry named .git in the work tree, found with find -P, capped) differs, the
 # run fails with
 # "checks changed git hooks — needs owner", on every platform, sandbox or not. A hooks
-# folder inside the work tree (core.hooksPath=.husky/_, gitignored and made by husky's
-# install step) is snapshot into the private folder before the command and, if the
-# command changed it, put back afterwards without following symlinks (a symlinked folder
-# on the way means needs owner); hooks never run through safe-git.sh, so that is enough.
-# Only a failed restore means needs owner there.
+# folder inside the work tree (core.hooksPath=.husky/_, gitignored, made by husky's
+# install step) that did not exist before and does after is allowed and listed in
+# "notes" ("checks created the hooks dir <path>"); safe-git.sh never runs hooks. Any
+# change to one that existed, or a symlink on the way to it, means needs owner. Files
+# read after the command are read only if they are regular files, never through a
+# symlink, and under a time limit (a FIFO cannot hang this script).
 #
 # Needs-owner marker. When the run fails with "checks changed git hooks — needs owner",
 # or the command is the no-checks script (exit 2, last line "no test command"), this
@@ -216,23 +228,25 @@ if [ $# -lt 2 ] || [ ! -d "$1" ]; then
   exit 2
 fi
 dir=$1; shift
-# Only absolute PATH entries, for this script and the checks: a relative one (".", "bin")
-# would let a file in the current or work folder stand in for git or node here.
-clean_path=""
+# The checks get the caller's PATH with only its absolute entries (a relative one, "." or
+# "bin", would pick up files from the current folder). This script itself resolves git
+# and node from that PATH once, now, and then runs on the system folders only, so a bin
+# folder in the work tree that is on the caller's PATH (and that checks can write) never
+# supplies a command this script runs afterwards (tail, sed, find, ...).
+checks_path=""
 IFS=: read -r -a path_in <<< "${PATH:-}"
-for p in ${path_in[@]+"${path_in[@]}"}; do case "$p" in /*) clean_path="${clean_path:+$clean_path:}$p" ;; esac; done
-PATH=$clean_path; export PATH
-# This script's own git and node, by absolute path.
-git_bin=$(command -v git 2>/dev/null) || git_bin=""
+for p in ${path_in[@]+"${path_in[@]}"}; do case "$p" in /*) checks_path="${checks_path:+$checks_path:}$p" ;; esac; done
+git_bin=$(PATH=$checks_path command -v git 2>/dev/null) || git_bin=""
 case "$git_bin" in /*) ;; *) git_bin=/usr/bin/false ;; esac
-node_bin=$(command -v node 2>/dev/null) || node_bin=""
+node_bin=$(PATH=$checks_path command -v node 2>/dev/null) || node_bin=""
 case "$node_bin" in /*) ;; *) node_bin="" ;; esac
+PATH=/usr/bin:/bin:/usr/sbin:/sbin; export PATH
 work=$(cd "$dir" && pwd -P)
 real_home=${HOME:-}
 real_mode=0   # 1 with SURROGENT_CHECKS_REAL_HOME=1: the checks keep the real HOME
 if [ "${SURROGENT_CHECKS_REAL_HOME:-}" = "1" ] && [ -n "$real_home" ]; then real_mode=1; fi
 
-# This script's private folder: the log, the JSON tail and the hooks snapshot. It is in
+# This script's private folder: the log and the JSON tail. It is in
 # the temp area checks may write, so the sandbox denies it to them entirely (no reading,
 # writing, listing, renaming or replacing it or the folders above it); the checks'
 # output reaches the log through a descriptor opened here, outside the sandbox.
@@ -265,7 +279,9 @@ trap 'killgroup; cleanup_files' EXIT
 trap 'exit 130' INT TERM
 
 # emit <exit code> <changed files, one per line>: prints the JSON line from $log.
-# A log that is no longer a plain file (replaced by a symlink) is never read.
+# A log that is no longer a plain file (replaced by a symlink) is never read. $notes
+# (one per line) become a "notes" array when set.
+notes=""
 emit() {
   local t; t=$(mktemp "$priv/tail.XXXXXX") || exit 2
   if [ -f "$log" ] && [ ! -L "$log" ]; then tail -n 80 "$log" > "$t" 2>/dev/null
@@ -276,11 +292,15 @@ emit() {
       const code = Number(process.argv[1]);
       const tail = fs.readFileSync(process.argv[2], "utf8");
       const changed = process.argv[3].split("\n").filter(Boolean);
-      process.stdout.write(JSON.stringify({ ok: code === 0, exitCode: code, logTail: tail, changedTracked: changed }) + "\n");
-    ' "$1" "$t" "$2"
+      const notes = process.argv[4].split("\n").filter(Boolean);
+      const out = { ok: code === 0, exitCode: code, logTail: tail, changedTracked: changed };
+      if (notes.length) out.notes = notes;
+      process.stdout.write(JSON.stringify(out) + "\n");
+    ' "$1" "$t" "$2" "${notes:-}"
   elif command -v jq >/dev/null 2>&1; then
-    jq -cRs --argjson c "$1" --arg ch "$2" \
-      '{ok: ($c == 0), exitCode: $c, logTail: ., changedTracked: ($ch | split("\n") | map(select(length > 0)))}' < "$t"
+    jq -cRs --argjson c "$1" --arg ch "$2" --arg nt "${notes:-}" \
+      '{ok: ($c == 0), exitCode: $c, logTail: ., changedTracked: ($ch | split("\n") | map(select(length > 0)))}
+       + (($nt | split("\n") | map(select(length > 0))) as $n | if ($n | length) > 0 then {notes: $n} else {} end)' < "$t"
   else
     echo "run-checks.sh: needs node or jq to write JSON" >&2
     exit 2
@@ -373,7 +393,7 @@ keep=(PATH LANG LC_ALL LC_CTYPE LC_MESSAGES TERM TMPDIR CI USER LOGNAME SHELL
 # Set below to the checks' own cache, never taken from the parent or $SURROGENT_CHECKS_ENV.
 cache_vars=" XDG_CACHE_HOME npm_config_cache NPM_CONFIG_CACHE pnpm_config_store_dir npm_config_store_dir PNPM_STORE_DIR YARN_CACHE_FOLDER
   GOCACHE GOMODCACHE CARGO_HOME GRADLE_USER_HOME MAVEN_OPTS PIP_CACHE_DIR UV_CACHE_DIR PLAYWRIGHT_BROWSERS_PATH
-  BUN_INSTALL_CACHE_DIR "
+  BUN_INSTALL_CACHE_DIR NO_UPDATE_NOTIFIER npm_config_update_notifier "
 # shellcheck disable=SC2206  # word-splitting the name list is intended
 keep+=(${SURROGENT_CHECKS_ENV:-})
 envargs=()
@@ -384,6 +404,7 @@ for name in "${keep[@]}"; do
   # With the temp HOME, PNPM_HOME and GOPATH (global commands, go install) would point
   # into the real home, which is not writable; they are not passed.
   if [ "$real_mode" -eq 0 ]; then case "$name" in PNPM_HOME|GOPATH) continue ;; esac; fi
+  if [ "$name" = PATH ]; then envargs+=("PATH=$checks_path"); continue; fi
   if [ -n "${!name+x}" ]; then envargs+=("$name=${!name}"); fi
 done
 
@@ -477,8 +498,9 @@ gread() { "$git_bin" -c core.fsmonitor=false "$@"; }
 # config file can run, it never goes into a submodule, and no transport could start
 # (ssh command "false", no file protocol). diff.external is not set to empty: git then
 # tries to run an empty command, and none of these commands diff anyway.
+# It runs under the time limit (timed, below), so a FIFO in the work tree cannot hang it.
 gsafe() {
-  GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 "$git_bin" -c core.fsmonitor=false -c core.hooksPath=/dev/null \
+  timed env GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 "$git_bin" -c core.fsmonitor=false -c core.hooksPath=/dev/null \
     -c submodule.recurse=false -c core.sshCommand=false -c protocol.file.allow=never "$@"
 }
 # git_where: the absolute real git dir, the common dir and the hooks path git would use,
@@ -490,6 +512,13 @@ git_where() {
    h=$(gread rev-parse --git-path hooks 2>/dev/null) || exit 1
    case "$h" in /*) ;; *) h="$PWD/$h" ;; esac
    printf '%s\n%s\n%s\n' "$g" "$c" "$h")
+}
+# timed_git_where: git_where under the time limit (after the checks; a FIFO must not hang).
+timed_git_where() {
+  if command -v perl >/dev/null 2>&1; then
+    perl -e 'alarm shift @ARGV; exec @ARGV or exit 127' "${SURROGENT_CHECKS_FP_SECONDS:-60}" \
+      bash -c "$(declare -f gread git_where); git_bin=\$1; dir=\$2; git_where" _ "$git_bin" "$dir"
+  else git_where; fi
 }
 is_git=0; git_common=""; git_dir=""; git_top=""; where_before=""
 git_protect=()   # folders and files checks must never write (subpath denies)
@@ -525,6 +554,19 @@ capped_find() {
   fi
   [ "$rc" -lt 128 ]
 }
+# timed <command...>: runs it with the time limit (perl alarm), so a FIFO or a slow file
+# system cannot hang this script after the checks; fails when cut off.
+timed() {
+  if command -v perl >/dev/null 2>&1; then perl -e 'alarm shift @ARGV; exec @ARGV or exit 127' "$fp_secs" "$@"
+  else "$@"; fi
+}
+# safe_sum <file>: cksum of a regular file, never through a symlink, never blocking on a
+# FIFO (cksum opens the file itself, under the time limit); "not-a-file" otherwise.
+safe_sum() {
+  if [ -f "$1" ] && [ ! -L "$1" ]; then
+    timed cksum "$1" 2>/dev/null | { read -r c n _ && echo "$c $n"; } || echo unreadable
+  else echo not-a-file; fi
+}
 # dir_fp <folder>: every entry's name, type, executable bit, link target and cksum.
 dir_fp() {
   local d=$1 f n=0
@@ -536,7 +578,7 @@ dir_fp() {
     [ -n "$f" ] || continue
     if [ -L "$f" ]; then printf 'l %s -> %s\n' "${f#"$d"}" "$(readlink "$f")"
     elif [ -d "$f" ]; then printf 'd %s\n' "${f#"$d"}"
-    elif [ -f "$f" ]; then printf 'f %s %s %s\n' "${f#"$d"}" "$([ -x "$f" ] && echo x)" "$(cksum < "$f")"
+    elif [ -f "$f" ]; then printf 'f %s %s %s\n' "${f#"$d"}" "$([ -x "$f" ] && echo x)" "$(safe_sum "$f")"
     else printf 'o %s\n' "${f#"$d"}"; fi
   done < <(LC_ALL=C sort "$priv/fp.list")
 }
@@ -553,11 +595,11 @@ git_entries_fp() {
     n=$((n + 1)); if [ "$n" -gt "$fp_cap" ]; then echo "capped .git"; return 0; fi
     printf 'git %s\n' "${g#"$git_top"}"
     if [ -L "$g" ]; then printf 'l %s\n' "$(readlink "$g")"
-    elif [ -f "$g" ]; then printf 'f %s\n' "$(cksum < "$g")"
+    elif [ -f "$g" ]; then printf 'f %s\n' "$(safe_sum "$g")"
     elif [ -d "$g" ]; then
       for f in config commondir gitdir; do
         if [ -L "$g/$f" ]; then printf '%s -> %s\n' "$f" "$(readlink "$g/$f")"
-        elif [ -f "$g/$f" ]; then printf '%s %s\n' "$f" "$(cksum < "$g/$f")"; fi
+        elif [ -e "$g/$f" ]; then printf '%s %s\n' "$f" "$(safe_sum "$g/$f")"; fi
       done
       dir_fp "$g/hooks"
     fi
@@ -569,9 +611,10 @@ git_entries_fp() {
 }
 # The hooks folder git would use: core.hooksPath (relative to the top of the work tree,
 # where git runs hooks), else the common dir's hooks/. When it lies inside the work tree
-# (husky's .husky/_, gitignored and made by the install step) it is work_hooks: a change
-# there is undone after the checks (see below). Anywhere else (the common dir's hooks/,
-# a folder outside the work tree) a change means needs owner.
+# it is work_hooks (husky's .husky/_, gitignored and made by the install step), checked
+# by work_hooks_fp below. Anywhere else (the common dir's hooks/, a folder outside the
+# work tree) it is part of fp_fixed. This script never writes, removes or copies
+# anything in the work tree.
 hooks_dir=""; work_hooks=""
 if [ "$is_git" -eq 1 ]; then
   hp=$(gread -C "$dir" config --get core.hooksPath 2>/dev/null) || hp=""
@@ -598,21 +641,23 @@ fp_fixed() {
   [ -n "$hooks_dir" ] && [ -z "$work_hooks" ] && dir_fp "$hooks_dir"
   git_entries_fp
 }
-# restore_hooks: puts work_hooks back as it was before the checks, never through a
-# symlink: every folder between the top and it must be a real folder; the path itself
-# is removed (rm -rf on a symlink removes the link only) and the snapshot copied back.
-restore_hooks() {
-  local rel=${work_hooks#"$git_top"/} cur=$git_top c
-  while [ "$rel" != "${rel#*/}" ]; do
-    c=${rel%%/*}; rel=${rel#*/}; cur="$cur/$c"
-    if [ -L "$cur" ] || { [ -e "$cur" ] && [ ! -d "$cur" ]; }; then return 1; fi
+# work_hooks_fp: "symlink" when the hooks folder or any folder between the top of the
+# work tree and it is a symlink; "absent" when it does not exist; else its resolved path
+# (cd, pwd -P) and dir_fp of that, links not followed any deeper. After the checks:
+# absent before and present after is allowed (the project's install made it, as the
+# owner's own install would; safe-git.sh never runs hooks) and noted; any other change,
+# and any symlink, means needs owner.
+work_hooks_fp() {
+  local rel=${work_hooks#"$git_top"/} cur=$git_top c r
+  while [ -n "$rel" ]; do
+    c=${rel%%/*}; if [ "$c" = "$rel" ]; then rel=""; else rel=${rel#*/}; fi
+    cur="$cur/$c"
+    if [ -L "$cur" ]; then echo symlink; return 0; fi
+    if [ ! -e "$cur" ]; then echo absent; return 0; fi
   done
-  rm -rf "$work_hooks" 2>/dev/null
-  if [ -e "$work_hooks" ] || [ -L "$work_hooks" ]; then return 1; fi
-  if [ "$snap_state" = present ]; then
-    mkdir -p "$(dirname "$work_hooks")" 2>/dev/null && cp -pPR "$priv/hooks-snap" "$work_hooks" 2>/dev/null || return 1
-  fi
-  [ "$(dir_fp "$work_hooks")" = "$work_before" ]
+  r=$(cd "$work_hooks" 2>/dev/null && pwd -P) || { echo "not-a-folder"; return 0; }
+  printf 'resolved %s\n' "$r"
+  dir_fp "$r"
 }
 
 # --- needs-owner marker (see the header) ---
@@ -684,7 +729,7 @@ for h in "${SURROGENT_REAL_HOME:-}" "$real_home"; do
   for b in "${bin_rel[@]}"; do canon "$h/$b"; bins+=("$CANON"); done
 done
 for b in /usr/local/bin /usr/local/sbin /opt/homebrew/bin /opt/homebrew/sbin /opt/local/bin /opt/local/sbin; do canon "$b"; bins+=("$CANON"); done
-IFS=: read -r -a path_dirs <<< "${PATH:-}"
+IFS=: read -r -a path_dirs <<< "$checks_path"
 for b in ${path_dirs[@]+"${path_dirs[@]}"}; do
   case "$b" in /*) if [ -d "$b" ]; then canon "${b%/}"; bins+=("$CANON"); fi ;; esac
 done
@@ -698,6 +743,14 @@ for b in ${bins[@]+"${bins[@]}"}; do
   for w in "${work_dirs[@]}"; do inside "$b" "$w" && skip=1; done
   for w in "${work_dirs[@]}" ${tmp_dirs[@]+"${tmp_dirs[@]}"}; do inside "$w" "$b" && skip=1; done
   [ "$skip" -eq 0 ] && bins_plain+=("$b")
+done
+
+# git and node found in a folder checks may write (a bin folder in the work tree or temp
+# on the caller's PATH) could be replaced by the checks; this script then uses the
+# system git and no node (jq writes the JSON, if installed).
+for w in "${work_dirs[@]}" ${tmp_dirs[@]+"${tmp_dirs[@]}"}; do
+  inside "$git_bin" "$w" && git_bin=/usr/bin/git
+  [ -n "$node_bin" ] && inside "$node_bin" "$w" && node_bin=""
 done
 
 # --- the checks' own cache ---
@@ -869,7 +922,7 @@ elif [ "$(uname -s)" = Darwin ]; then
     # into a regex. Probed: .gitignore, .github and x.git stay writable.) Only when <dir>
     # is a git work tree: verify-clean.sh clones into a plain temp folder.
     [ "$is_git" -eq 1 ] && for w in "${work_dirs[@]}"; do
-      params+=(-D "GW_$i=$w"); profile+=$'\n  (require-all (subpath (param "GW_'"$i"'")) (regex #"/\.git(/|$)"))'; i=$((i + 1))
+      params+=(-D "GW_$i=$w"); profile+=$'\n  (require-all (subpath (param "GW_'"$i"'")) (regex #"/\.[gG][iI][tT](/|$)"))'; i=$((i + 1))
     done
     profile+=')'
     # Credential paths: no reading, writing or connecting.
@@ -917,6 +970,13 @@ elif [ "$(uname -s)" = Darwin ]; then
     # No mounting or unmounting (hdiutil attach -mountpoint over a never-writable folder
     # succeeded without this; probed), and no writing preferences (cfprefsd).
     profile+=$'\n(deny file-mount)\n(deny file-unmount)\n(deny user-preference-write)'
+    # No starting programs through LaunchServices (open) or Apple Events (osascript),
+    # and no attaching disk images even without mounting them (probed: each fails).
+    profile+=$'\n(deny mach-lookup (global-name "com.apple.coreservices.launchservicesd")'
+    profile+=$'\n  (global-name "com.apple.lsd.mapdb") (global-name "com.apple.lsd.modifydb")'
+    profile+=$'\n  (global-name "com.apple.coreservices.appleevents") (global-name "com.apple.coreservices.quarantine-resolver")'
+    profile+=$'\n  (global-name-prefix "com.apple.DiskArbitration") (global-name-prefix "com.apple.diskimagescontroller")'
+    profile+=$'\n  (global-name-prefix "com.apple.diskimages"))'
     # This script's private folder, last: no reading, writing or listing it at all.
     pp PRIV subpath "$priv"; profile+=$'\n(deny file-read* file-write*'"$filters)"
     # Except reading the log's metadata: tools fstat their stdout and stderr (cat fails
@@ -1067,21 +1127,18 @@ if [ -n "$check_cache" ]; then
     "BUN_INSTALL_CACHE_DIR=$check_cache/bun")
 fi
 # npm's user config is /dev/null: empty, and nothing for a check to swap.
+# No update checks over the network by npm and the tools that use update-notifier.
+envargs+=(NO_UPDATE_NOTIFIER=1 npm_config_update_notifier=false)
 envargs+=(GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=credential.helper GIT_CONFIG_VALUE_0=
   "NPM_CONFIG_USERCONFIG=/dev/null")
 
 tracked() { gsafe -C "$dir" status --porcelain --untracked-files=no --ignore-submodules=all 2>/dev/null; }
 before=""
 [ "$is_git" -eq 1 ] && before=$(tracked)
-fixed_before=""; work_before=""; snap_state=none
+fixed_before=""; work_before=""
 if [ "$is_git" -eq 1 ]; then
   fixed_before=$(fp_fixed)
-  if [ -n "$work_hooks" ]; then
-    work_before=$(dir_fp "$work_hooks")
-    if [ ! -e "$work_hooks" ] && [ ! -L "$work_hooks" ]; then snap_state=absent
-    elif cp -pPR "$work_hooks" "$priv/hooks-snap" 2>/dev/null; then snap_state=present
-    else snap_state=failed; fi
-  fi
+  [ -n "$work_hooks" ] && work_before=$(work_hooks_fp)
 fi
 
 # set -m starts the background job in a process group of its own (its leader's pid),
@@ -1122,7 +1179,7 @@ fi
 git_msg=""
 changed=""
 if [ "$is_git" -eq 1 ]; then
-  where_after=$(git_where) || where_after="unresolved"
+  where_after=$(timed_git_where) || where_after="unresolved"
   if [ "$where_after" != "$where_before" ]; then
     git_msg="the git dir, common dir or hooks path changed while the checks ran (before: $(tr '\n' ' ' <<< "$where_before")after: $(tr '\n' ' ' <<< "$where_after"))"
   else
@@ -1131,18 +1188,28 @@ if [ "$is_git" -eq 1 ]; then
       git_msg="the .git and hooks fingerprint hit its cap (more than $fp_cap entries or $fp_secs seconds)"
     elif [ "$fixed_after" != "$fixed_before" ]; then
       git_msg="the git hooks, core.hooksPath or a .git in the work tree changed while the checks ran"
-    elif [ -n "$work_hooks" ] && [ "$(dir_fp "$work_hooks")" != "$work_before" ]; then
-      # A hooks folder in the work tree (husky's .husky/_): hooks never run through
-      # safe-git.sh, so it is put back as it was instead of stopping the run.
-      if grep -q '^capped' <<< "$work_before" || [ "$snap_state" = failed ] || ! restore_hooks; then
-        git_msg="the hooks folder $work_hooks changed while the checks ran and could not be restored"
-      else
-        printf '\nrun-checks.sh: the checks changed the hooks folder %s; it was restored as it was before.\n' "$work_hooks" >> "$log"
+    elif [ -n "$work_hooks" ]; then
+      work_after=$(work_hooks_fp)
+      if [ "$work_after" = symlink ] || [ "$work_before" = symlink ]; then
+        git_msg="the hooks folder $work_hooks, or a folder above it in the work tree, is a symlink"
+      elif grep -q '^capped' <<< "$work_before$work_after"; then
+        git_msg="the hooks folder fingerprint hit its cap (more than $fp_cap entries or $fp_secs seconds)"
+      elif [ "$work_after" != "$work_before" ]; then
+        if [ "$work_before" = absent ] && [ "${work_after%%$'\n'*}" != "not-a-folder" ]; then
+          notes="checks created the hooks dir $work_hooks"
+        else
+          git_msg="the hooks folder $work_hooks changed while the checks ran"
+        fi
       fi
     fi
   fi
   if [ "$where_after" = "$where_before" ]; then
-    after=$(tracked)
+    if ! after=$(tracked); then
+      # Cut off by the time limit (a FIFO among the tracked files?): fail, since the
+      # changed files cannot be listed.
+      notes="${notes:+$notes$'\n'}git status did not finish within $fp_secs seconds; changedTracked may be incomplete"
+      [ "$code" -eq 0 ] && code=1
+    fi
     if [ "$after" != "$before" ]; then
       # Paths whose status line is new or different after the command.
       changed=$(comm -13 <(printf '%s\n' "$before" | LC_ALL=C sort) <(printf '%s\n' "$after" | LC_ALL=C sort) \
