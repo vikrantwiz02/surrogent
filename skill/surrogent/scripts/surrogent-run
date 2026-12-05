@@ -1,0 +1,419 @@
+#!/usr/bin/env bash
+# surrogent-run: runs Surrogent unattended in claude -p and waits out usage limits.
+#
+#   surrogent-run [--repo <dir>] "<task>"   start a run in <dir> (default: the current folder)
+#   surrogent-run --resume <run>            go on with a run: its folder name in ~/.surrogent/runs, or its path
+#   surrogent-run --resume-all              go on with every run in ~/.surrogent/waiting.json, each once due
+#
+# install.sh links it as ~/.surrogent/bin/surrogent-run.
+#
+# Each claude call is
+#   claude -p <prompt> [--resume <session>] --settings ~/.surrogent/unattended-settings.json
+#          --add-dir ~/.surrogent/runs --strict-mcp-config --output-format stream-json --verbose
+# run in the repository, with stdin closed and, in its environment, SURROGENT_UNATTENDED=1 (the
+# skill never waits for an answer), SURROGENT_CHECKS_APPROVED=1 (README, "Unattended runs"),
+# SURROGENT_LOCK_PID=<this launcher's pid> (the skill takes the run's lock for it), and Claude
+# Code's retry watchdog: CLAUDE_CODE_RETRY_WATCHDOG=1 with
+# CLAUDE_CODE_RETRY_WATCHDOG_MAX_USAGE_LIMIT_WAIT_MS=21600000, so claude itself waits at a usage
+# limit that resets within 6 hours, and stops at once for a later reset. (Both names were
+# checked in the Claude Code 2.1.337 binary: a boolean, and a whole number of milliseconds.)
+# The settings file must exist; README.md, "Unattended runs", shows it.
+#
+# The skill prints SURROGENT_RUN=<run folder> when it starts; the session id comes from the
+# stream-json events. Each call's output is kept in <run>/launcher/. When claude ends:
+#   - the run's state.json (see run-state.sh) says done, needs-owner or failed: print the outcome
+#     and stop (exit 0, 3 or 1);
+#   - the output shows a usage-limit stop (the text "You've hit your ... limit" in the result,
+#     an API-error message or stderr, or rate_limit api_retry events before a failed end): set
+#     the status to waiting-limit with resetAt, add the run to ~/.surrogent/waiting.json, sleep
+#     until resetAt plus 2 minutes (30 minutes when no reset time can be read), then
+#     claude -p --resume <session> "Continue the surrogent run <run> from its saved state.";
+#   - anything else with the run unfinished: resume the same way after 60, 120 and 240 seconds;
+#     after a 4th such end, set the status to failed and stop (exit 1).
+# The reset time is read from "resets <h[:mm]am|pm>" (today, or tomorrow when already past),
+# "resets <weekday> <h[:mm]am|pm>" (the next such weekday) and "resets <Mon> <d>[, <yyyy>],
+# <h[:mm]am|pm>" (this year, or the next when already past), in the local time zone, or in the
+# zone named in parentheses after it when that is a valid zone name (otherwise it is ignored).
+#
+# Locks: the run's lock (run-state.sh lock) is held while a launcher works on it and released
+# on exit; a second launcher on the same run exits 4 with "run is already being worked on".
+# waiting.json is written atomically (temp file plus rename) under ~/.surrogent/waiting.lock.
+# --resume-all resumes, one after the other, each waiting run whose resume time (resetAt plus
+# 2 minutes) has passed, each under its own lock, and sleeps until the next one is due; a run
+# whose lock is held elsewhere is skipped. It exits 0 when no run is left waiting.
+# Exit codes: 0 done, 1 failed, 2 usage or setup error, 3 needs owner, 4 run is locked.
+#
+# For tests: SURROGENT_SLEEP_CMD replaces sleep (called as <cmd> <seconds>), SURROGENT_NOW
+# replaces the clock (epoch seconds, or the path of a file holding them), and
+# --parse-reset "<text>" prints "<epoch> <ISO time>" for a limit message (exit 1 when it has
+# no readable reset time). Written for bash 3.2 (the macOS default).
+set -euo pipefail
+
+src=${BASH_SOURCE[0]}
+while [ -L "$src" ]; do
+  dir=$(cd -P "$(dirname "$src")" && pwd); src=$(readlink "$src")
+  case "$src" in /*) ;; *) src="$dir/$src" ;; esac
+done
+here=$(cd -P "$(dirname "$src")" && pwd)
+rs="$here/run-state.sh"
+
+sur="${HOME:?HOME is not set}/.surrogent"
+runs_dir="$sur/runs"
+settings="$sur/unattended-settings.json"
+waiting_file="$sur/waiting.json"
+wlock="$sur/waiting.lock"
+
+say() { printf 'surrogent-run: %s\n' "$*" >&2; }
+usage() { sed -n '4,6p' "$src" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+now() {
+  if [ -n "${SURROGENT_NOW:-}" ]; then
+    case "$SURROGENT_NOW" in /*) cat "$SURROGENT_NOW" ;; *) printf '%s\n' "$SURROGENT_NOW" ;; esac
+  else date +%s; fi
+}
+nap() { [ "$1" -gt 0 ] || return 0; "${SURROGENT_SLEEP_CMD:-sleep}" "$1"; }
+when() { date -r "$1" '+%a %d %b %Y %H:%M %Z' 2>/dev/null || date -d "@$1" '+%a %d %b %Y %H:%M %Z' 2>/dev/null || echo "$1"; }
+
+# JavaScript helpers: the reset-time parser, the stream-json reader and waiting.json.
+# shellcheck disable=SC2016  # JavaScript, not shell
+JS='
+const fs = require("fs");
+const [mode, ...args] = process.argv.slice(1);
+const nowMs = Number(process.env.SG_NOW) * 1000;
+const DAYS = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
+const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+const zoneOk = (z) => { try { new Intl.DateTimeFormat("en-US", { timeZone: z }); return true; } catch { return false; } };
+function wall(ms, tz) {
+  const f = new Intl.DateTimeFormat("en-US", { timeZone: tz, hourCycle: "h23", year: "numeric", month: "numeric",
+    day: "numeric", hour: "numeric", minute: "numeric", weekday: "short" });
+  const o = {};
+  for (const p of f.formatToParts(new Date(ms))) o[p.type] = p.value;
+  return { y: +o.year, m: +o.month - 1, d: +o.day, h: +o.hour % 24, mi: +o.minute, wd: DAYS.indexOf(o.weekday.toLowerCase()) };
+}
+// The epoch ms of a wall-clock time in a zone (k days after y-m-d).
+function zoned(y, m, d, k, h, mi, tz) {
+  const day = new Date(Date.UTC(y, m, d + k));
+  const want = Date.UTC(day.getUTCFullYear(), day.getUTCMonth(), day.getUTCDate(), h, mi);
+  let t = want;
+  for (let i = 0; i < 4; i++) { const w = wall(t, tz); t += want - Date.UTC(w.y, w.m, w.d, w.h, w.mi); }
+  return t;
+}
+const LIMIT = /You(?:\u0027|\u2019)ve hit your ([^\n"]*?)\blimit\b([^\n]*)/i;
+function parseReset(text) {
+  const m = LIMIT.exec(text);
+  if (!m) return null;
+  const r = /\bresets\s+([^\n\u00b7]+)/i.exec(m[2]);
+  if (!r) return null;
+  let s = r[1].trim().replace(/["\u0027.\s]+$/, "");
+  let tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const z = /\(([^()]*)\)$/.exec(s);
+  if (z) { if (zoneOk(z[1].trim())) tz = z[1].trim(); s = s.slice(0, z.index).trim(); }
+  const t = /(^|[\s,])(\d{1,2})(?::(\d{2}))?\s*([ap])\.?m\.?$/i.exec(s);
+  if (!t) return null;
+  let h = Number(t[2]); const mi = t[3] ? Number(t[3]) : 0;
+  if (h < 1 || h > 12 || mi > 59) return null;
+  h = (h % 12) + (t[4].toLowerCase() === "p" ? 12 : 0);
+  const pre = s.slice(0, t.index).replace(/[\s,]+$/, "").trim();
+  const n = wall(nowMs, tz);
+  let at;
+  if (pre === "") {
+    at = zoned(n.y, n.m, n.d, 0, h, mi, tz);
+    if (at <= nowMs) at = zoned(n.y, n.m, n.d, 1, h, mi, tz);
+  } else if (/^[a-z]{3}[a-z]*\.?$/i.test(pre) && DAYS.indexOf(pre.slice(0, 3).toLowerCase()) >= 0) {
+    const k = (DAYS.indexOf(pre.slice(0, 3).toLowerCase()) - n.wd + 7) % 7;
+    at = zoned(n.y, n.m, n.d, k, h, mi, tz);
+    if (at <= nowMs) at = zoned(n.y, n.m, n.d, k + 7, h, mi, tz);
+  } else {
+    const md = /^([a-z]{3})[a-z]*\.?\s+(\d{1,2})(?:,?\s*(\d{4}))?$/i.exec(pre);
+    if (!md || MONTHS.indexOf(md[1].toLowerCase()) < 0) return null;
+    const mon = MONTHS.indexOf(md[1].toLowerCase()), day = Number(md[2]);
+    if (day < 1 || day > 31) return null;
+    at = zoned(md[3] ? Number(md[3]) : n.y, mon, day, 0, h, mi, tz);
+    if (!md[3] && at <= nowMs) at = zoned(n.y + 1, mon, day, 0, h, mi, tz);
+  }
+  return Number.isFinite(at) ? at : null;
+}
+function writeAtomic(file, data) {
+  const tmp = `${file}.tmp.${process.pid}`;
+  fs.writeFileSync(tmp, data);
+  fs.renameSync(tmp, file);
+}
+const readWaiting = (file) => {
+  if (!fs.existsSync(file)) return [];
+  const w = JSON.parse(fs.readFileSync(file, "utf8"));
+  if (!Array.isArray(w)) throw new Error(`${file} is not an array`);
+  return w.filter((e) => e && typeof e.run === "string");
+};
+if (mode === "parse") {
+  const at = parseReset(args[0]);
+  if (at === null) process.exit(1);
+  console.log(`${Math.round(at / 1000)} ${new Date(at).toISOString()}`);
+} else if (mode === "analyze") {
+  const [outFile, errFile, code] = args;
+  const out = fs.existsSync(outFile) ? fs.readFileSync(outFile, "utf8") : "";
+  const err = fs.existsSync(errFile) ? fs.readFileSync(errFile, "utf8") : "";
+  let sid = "", run = "", retryRate = false, isError = false;
+  const texts = [];
+  for (const line of out.split("\n")) {
+    if (!run) {
+      const r = /SURROGENT_RUN=(\/[^"\\\s]+)/.exec(line);
+      if (r && fs.existsSync(r[1] + "/state.json")) run = r[1];
+    }
+    let e;
+    try { e = JSON.parse(line); } catch { continue; }
+    if (!e || typeof e !== "object") continue;
+    if (typeof e.session_id === "string" && /^[A-Za-z0-9._-]+$/.test(e.session_id)) sid = e.session_id;
+    if (e.type === "system" && e.subtype === "api_retry") retryRate = e.error === "rate_limit";
+    if (e.type === "result") {
+      isError = e.is_error === true;
+      if (typeof e.result === "string") texts.push(e.result);
+      if (Array.isArray(e.errors)) texts.push(...e.errors.map(String));
+    }
+    if (e.type === "assistant" && (e.error !== undefined || (e.message && e.message.model === "<synthetic>"))) {
+      for (const c of (e.message && Array.isArray(e.message.content) ? e.message.content : [])) if (c && c.type === "text") texts.push(String(c.text));
+    }
+  }
+  texts.push(err);
+  const hit = texts.find((t) => LIMIT.test(t));
+  const limit = hit !== undefined || ((Number(code) !== 0 || isError) && retryRate);
+  const at = hit !== undefined ? parseReset(hit) : null;
+  console.log(`sid=${sid}\nrun=${run}\nlimit=${limit ? 1 : 0}`);
+  if (at !== null) console.log(`reset=${Math.round(at / 1000)}\nresetIso=${new Date(at).toISOString()}`);
+} else if (mode === "put") {
+  const [file, run, sessionId, resetAt, resumeAt, top] = args;
+  const w = readWaiting(file).filter((e) => e.run !== run);
+  w.push({ run, sessionId: sessionId || null, resetAt: resetAt || null, resumeAt: Number(resumeAt), top });
+  writeAtomic(file, JSON.stringify(w, null, 2) + "\n");
+} else if (mode === "del") {
+  const [file, run] = args;
+  if (fs.existsSync(file)) writeAtomic(file, JSON.stringify(readWaiting(file).filter((e) => e.run !== run), null, 2) + "\n");
+} else if (mode === "list") {
+  for (const e of readWaiting(args[0]).sort((a, b) => a.resumeAt - b.resumeAt)) console.log(`${Math.round(Number(e.resumeAt)) || 0}\t${e.run}`);
+} else if (mode === "resume-at") {
+  const e = readWaiting(args[0]).find((x) => x.run === args[1]);
+  if (e && Number.isFinite(Number(e.resumeAt))) console.log(Math.round(Number(e.resumeAt)));
+} else if (mode === "epoch") {
+  const t = Date.parse(args[0]);
+  if (Number.isFinite(t)) console.log(Math.round(t / 1000));
+} else { process.exit(2); }
+'
+js() { SG_NOW=$(now) node -e "$JS" "$@"; }
+
+# --- waiting.json, under its own lock ---
+wlock_take() {
+  local tries=0 o
+  mkdir -p "$sur"
+  while ! mkdir "$wlock" 2>/dev/null; do
+    o=$(cat "$wlock/pid" 2>/dev/null || true)
+    if { [ -n "$o" ] && ! ps -p "$o" >/dev/null 2>&1; } || [ -n "$(find "$wlock" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then
+      rm -rf "$wlock"; continue
+    fi
+    tries=$((tries + 1))
+    [ "$tries" -lt 200 ] || { say "cannot lock $waiting_file (held by pid ${o:-?})"; return 1; }
+    sleep 0.1
+  done
+  echo $$ > "$wlock/pid"
+}
+waiting() { # waiting <put|del|list|resume-at> <args...>
+  local op=$1 rc=0; shift
+  wlock_take || return 1
+  js "$op" "$waiting_file" "$@" || rc=$?
+  rm -rf "$wlock"
+  return "$rc"
+}
+
+# --- the run's lock ---
+held=
+take_lock() {
+  "$rs" lock "$1" --pid $$ || return 1
+  held=$1
+}
+release_lock() {
+  [ -n "$held" ] || return 0
+  "$rs" unlock "$held" --pid $$ >/dev/null 2>&1 || true
+  held=
+}
+tmpd=$(mktemp -d)
+cleanup() { release_lock; rm -rf "$tmpd"; }
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+
+# outcome <run> <status>: prints how the run ended, drops it from waiting.json, releases the lock.
+outcome() {
+  local run=$1 status=$2 line
+  line=$("$rs" get "$run" outcome 2>/dev/null || true)
+  waiting del "$run" || true
+  release_lock
+  echo "surrogent-run: $(basename "$run"): $status${line:+ ($line)}; run folder $run"
+  [ -f "$run/summary.md" ] && echo "surrogent-run: summary: $run/summary.md"
+  case "$status" in done) return 0 ;; needs-owner) return 3 ;; *) return 1 ;; esac
+}
+
+# --- one claude call ---
+watchdog=(CLAUDE_CODE_RETRY_WATCHDOG=1 CLAUDE_CODE_RETRY_WATCHDOG_MAX_USAGE_LIMIT_WAIT_MS=21600000)
+calls=0
+a_out=; a_err=; a_code=0
+attempt() { # attempt <dir> <prompt> <session or empty>
+  calls=$((calls + 1))
+  a_out="$tmpd/$calls.jsonl"; a_err="$tmpd/$calls.err"
+  local args=(-p "$2")
+  [ -z "$3" ] || args+=(--resume "$3")
+  args+=(--settings "$settings" --add-dir "$runs_dir" --strict-mcp-config --output-format stream-json --verbose)
+  a_code=0
+  (cd "$1" && env SURROGENT_UNATTENDED=1 SURROGENT_CHECKS_APPROVED=1 SURROGENT_LOCK_PID=$$ "${watchdog[@]}" \
+     claude "${args[@]}" < /dev/null > "$a_out" 2> "$a_err") || a_code=$?
+}
+an_sid=; an_run=; an_limit=0; an_reset=; an_reset_iso=
+analyze() {
+  local k v
+  an_sid=; an_run=; an_limit=0; an_reset=; an_reset_iso=
+  while IFS='=' read -r k v; do
+    case "$k" in sid) an_sid=$v ;; run) an_run=$v ;; limit) an_limit=$v ;; reset) an_reset=$v ;; resetIso) an_reset_iso=$v ;; esac
+  done < <(js analyze "$a_out" "$a_err" "$a_code")
+}
+keep_logs() {
+  mkdir -p "$1/launcher"
+  local base
+  base="$1/launcher/$(date +%Y%m%d-%H%M%S)-$$-$calls"
+  cp "$a_out" "$base.jsonl"; cp "$a_err" "$base.err"
+}
+
+# drive <run or empty> <dir> <prompt> <session or empty>: calls claude until the run ends.
+drive() {
+  local run=$1 dir=$2 prompt=$3 sid=$4 fails=0 status name resume_at wait_s
+  while :; do
+    attempt "$dir" "$prompt" "$sid"
+    analyze
+    [ -z "$an_sid" ] || sid=$an_sid
+    if [ -z "$run" ] && [ -n "$an_run" ]; then
+      run=$an_run
+      take_lock "$run" || return 4
+    fi
+    status=
+    if [ -n "$run" ]; then
+      keep_logs "$run"
+      [ -z "$sid" ] || "$rs" set "$run" "sessionId=$sid"
+      status=$("$rs" get "$run" status 2>/dev/null || true)
+    fi
+    case "$status" in done|needs-owner|failed) outcome "$run" "$status"; return $? ;; esac
+    name=$(basename "${run:-the-run}")
+    if [ "$an_limit" = 1 ]; then
+      fails=0
+      if [ -n "$an_reset" ]; then resume_at=$((an_reset + 120)); else resume_at=$(( $(now) + 1800 )); fi
+      if [ -n "$run" ]; then
+        "$rs" set "$run" status=waiting-limit "resetAt=$an_reset_iso"
+        waiting put "$run" "$sid" "$an_reset_iso" "$resume_at" "$dir"
+      fi
+      if [ -n "$an_reset" ]; then say "$name: usage limit reached; it resets $(when "$an_reset"); resuming $(when "$resume_at")"
+      else say "$name: usage limit reached; no reset time found; trying again $(when "$resume_at")"; fi
+      nap $((resume_at - $(now)))
+      [ -z "$run" ] || "$rs" set "$run" status=running resetAt=
+    else
+      fails=$((fails + 1))
+      if [ "$fails" -gt 3 ]; then
+        say "$name: claude ended $fails times in a row without finishing the run (last exit $a_code); giving up"
+        if [ -n "$run" ]; then
+          "$rs" set "$run" status=failed "outcome=surrogent-run: claude ended $fails times in a row without finishing the run (last exit $a_code)"
+          outcome "$run" failed; return $?
+        fi
+        return 1
+      fi
+      wait_s=$((60 << (fails - 1)))
+      say "$name: claude ended (exit $a_code) without finishing the run; resuming in $wait_s s (retry $fails of 3)"
+      nap "$wait_s"
+    fi
+    if [ -n "$run" ] && [ -n "$sid" ]; then prompt="Continue the surrogent run $name from its saved state."
+    elif [ -n "$run" ]; then prompt="Use the surrogent skill to resume the run $run."
+    elif [ -n "$sid" ]; then prompt="Continue the surrogent run from where it stopped."
+    else say "claude ended before the run started, with no session to resume (exit $a_code); see $a_err"; cat "$a_err" >&2 || true; return 1
+    fi
+  done
+}
+
+# resume_run <run folder>
+resume_run() {
+  local run=$1 status sid top resume_at r prompt
+  [ -f "$run/state.json" ] || { say "no state.json in $run"; return 2; }
+  take_lock "$run" || return 4
+  status=$("$rs" get "$run" status 2>/dev/null || true)
+  case "$status" in done|needs-owner|failed) outcome "$run" "$status"; return $? ;; esac
+  sid=$("$rs" get "$run" sessionId 2>/dev/null || true)
+  top=$("$rs" get "$run" top 2>/dev/null || true)
+  if [ -z "$top" ] || [ ! -d "$top" ]; then say "$run: its repository (top in state.json) is missing: ${top:-unset}"; release_lock; return 2; fi
+  if [ "$status" = waiting-limit ]; then
+    resume_at=$(waiting resume-at "$run" || true)
+    if [ -z "$resume_at" ]; then
+      r=$("$rs" get "$run" resetAt 2>/dev/null || true)
+      [ -z "$r" ] || resume_at=$(js epoch "$r")
+      [ -z "$resume_at" ] || resume_at=$((resume_at + 120))
+    fi
+    if [ -n "$resume_at" ] && [ "$resume_at" -gt "$(now)" ]; then
+      say "$(basename "$run"): waiting for the usage limit; resuming $(when "$resume_at")"
+      nap $((resume_at - $(now)))
+    fi
+  fi
+  "$rs" set "$run" status=running resetAt=
+  if [ -n "$sid" ]; then prompt="Continue the surrogent run $(basename "$run") from its saved state."
+  else prompt="Use the surrogent skill to resume the run $run."; fi
+  drive "$run" "$top" "$prompt" "$sid"
+}
+
+resume_all() {
+  local skipped=' ' ra run next rc t
+  local due=()
+  while :; do
+    due=(); next=; t=$(now)
+    while IFS="$(printf '\t')" read -r ra run; do
+      [ -n "$run" ] || continue
+      case "$skipped" in *" $run "*) continue ;; esac
+      if [ "$ra" -le "$t" ]; then due+=("$run")
+      elif [ -z "$next" ] || [ "$ra" -lt "$next" ]; then next=$ra; fi
+    done < <(waiting list)
+    if [ "${#due[@]}" -gt 0 ]; then
+      for run in "${due[@]}"; do
+        if [ ! -f "$run/state.json" ]; then say "$run is gone; dropping it from waiting.json"; waiting del "$run"; continue; fi
+        rc=0; resume_run "$run" || rc=$?
+        case "$rc" in 0|1|3) ;; *) skipped="$skipped$run "; say "skipping $run for now (exit $rc)" ;; esac
+      done
+      continue
+    fi
+    if [ -z "$next" ]; then say "no run is waiting"; return 0; fi
+    say "next waiting run is due $(when "$next")"
+    nap $((next - $(now)))
+  done
+}
+
+# --- arguments ---
+[ $# -ge 1 ] || usage
+case "$1" in
+  --parse-reset) [ $# -eq 2 ] || usage; js parse "$2"; exit $? ;;
+  -h|--help) usage ;;
+esac
+if ! command -v claude >/dev/null 2>&1; then say "claude (Claude Code) is not on PATH"; exit 2; fi
+if [ ! -f "$settings" ]; then
+  say "missing $settings: create it as README.md shows (\"Unattended runs\"), then run this again"
+  exit 2
+fi
+mkdir -p "$runs_dir"
+
+case "$1" in
+  --resume)
+    [ $# -eq 2 ] && [ -n "$2" ] || usage
+    case "$2" in */*) run=$2 ;; *) run="$runs_dir/$2" ;; esac
+    [ -d "$run" ] || { say "no such run: $2"; exit 2; }
+    run=$(cd "$run" && pwd -P)
+    rc=0; resume_run "$run" || rc=$?
+    exit "$rc" ;;
+  --resume-all)
+    [ $# -eq 1 ] || usage
+    resume_all ;;
+  *)
+    repo=.
+    if [ "$1" = --repo ]; then [ $# -ge 3 ] || usage; repo=$2; shift 2; fi
+    [ $# -eq 1 ] && [ -n "$1" ] || usage
+    case "$1" in -*) usage ;; esac
+    [ -d "$repo" ] || { say "no such folder: $repo"; exit 2; }
+    dir=$(cd "$repo" && pwd -P)
+    rc=0; drive "" "$dir" "Use the surrogent skill to do this task: $1" "" || rc=$?
+    exit "$rc" ;;
+esac

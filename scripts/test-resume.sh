@@ -1,0 +1,432 @@
+#!/usr/bin/env bash
+# ok and bad always return 0, so "A && ok || bad" is a safe if-then-else here;
+# single-quoted bodies are meant to expand in the child shell.
+# shellcheck disable=SC2015,SC2016,SC2030,SC2031
+# Tests saving and resuming a run: run-state.sh (state.json, the run lock, picking a run,
+# the resume point) and the unattended launcher surrogent-run, against a fake claude and a
+# fake clock. Never runs the real claude, never touches the real ~/.surrogent or ~/Library:
+# HOME is a throwaway folder.
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd -P)
+public=$(cd "$here/.." && pwd -P)
+scripts="$public/skill/surrogent/scripts"
+rs="$scripts/run-state.sh"
+launcher="$scripts/surrogent-run"
+real_home=$HOME
+
+tmp=$(mktemp -d)
+bgpids=()
+cleanup() {
+  set +e
+  for p in ${bgpids[@]+"${bgpids[@]}"}; do kill "$p" 2>/dev/null; done
+  rm -rf "$tmp"
+}
+trap cleanup EXIT
+tmp=$(cd "$tmp" && pwd -P)
+case "$tmp" in "$real_home"|"$real_home/.claude"*|"$real_home/.surrogent"*|"$real_home/Library"*)
+  echo "refusing: temp dir $tmp overlaps the real home" >&2; exit 2 ;;
+esac
+pass=0; failn=0
+ok() { echo "ok - $1"; pass=$((pass+1)); }
+bad() { echo "FAIL - $1"; failn=$((failn+1)); }
+
+# field <json> <expr>: evaluates a JS expression on the parsed JSON (as j). Expressions are
+# literals written in this file.
+field() { node -e 'const j=JSON.parse(process.argv[1]); process.stdout.write(String(new Function("j", "return (" + process.argv[2] + ")")(j)))' "$1" "$2"; }
+iso() { node -e 'process.stdout.write(new Date(process.argv[1]).toISOString())' "$1"; }
+epoch() { node -e 'process.stdout.write(String(Date.parse(process.argv[1]) / 1000))' "$1"; }
+
+# Nothing from the tester's environment that the launcher reads.
+unset SURROGENT_RUN_DIR SURROGENT_LOCK_PID SURROGENT_UNATTENDED SURROGENT_CHECKS_APPROVED SURROGENT_NOW \
+  SURROGENT_SLEEP_CMD CLAUDE_CODE_RETRY_WATCHDOG CLAUDE_CODE_RETRY_WATCHDOG_MAX_USAGE_LIMIT_WAIT_MS
+export HOME="$tmp/home"; mkdir -p "$HOME"
+export TMPDIR="$tmp/scratch"; mkdir -p "$TMPDIR"
+
+# ======================= run-state.sh: set and get =======================
+r="$tmp/rs1"; mkdir -p "$r"
+set +e; out=$("$rs" get "$r" status 2>&1); code=$?; set -e
+[ "$code" -eq 1 ] && [ -z "$out" ] && ok "run-state: get with no state.json exits 1 and prints nothing" || bad "get without state (exit $code): $out"
+
+"$rs" set "$r" step=plan round=0 status=running top=/some/repo
+j=$(cat "$r/state.json")
+[ "$(field "$j" j.step)" = plan ] && [ "$(field "$j" 'typeof j.round')" = number ] && [ "$(field "$j" j.status)" = running ] \
+  && [ "$(field "$j" '!isNaN(Date.parse(j.updatedAt))')" = true ] \
+  && ok "run-state: set writes step, a numeric round, status and updatedAt" || bad "set: $j"
+[ "$("$rs" get "$r" step)" = plan ] && [ "$("$rs" get "$r" top)" = /some/repo ] && ok "run-state: get reads a field" || bad "get field"
+set +e; out=$("$rs" get "$r" sessionId 2>&1); code=$?; set -e
+[ "$code" -eq 1 ] && [ -z "$out" ] && ok "run-state: get of a missing field exits 1 and prints nothing" || bad "get missing field (exit $code): $out"
+
+"$rs" set "$r" sessionId=abc-123
+[ "$("$rs" get "$r" step)" = plan ] && [ "$("$rs" get "$r" sessionId)" = abc-123 ] && ok "run-state: set merges into the existing state" || bad "merge: $(cat "$r/state.json")"
+"$rs" set "$r" sessionId=
+set +e; "$rs" get "$r" sessionId >/dev/null 2>&1; code=$?; set -e
+[ "$code" -eq 1 ] && ok "run-state: an empty value removes the field" || bad "remove field (exit $code): $(cat "$r/state.json")"
+
+for badarg in status=sleeping step=coffee round=two nosuchkey=1 head=xyz noequals; do
+  before=$(cat "$r/state.json")
+  set +e; "$rs" set "$r" "$badarg" >/dev/null 2>&1; code=$?; set -e
+  if [ "$code" -eq 2 ] && [ "$(cat "$r/state.json")" = "$before" ]; then ok "run-state: refuses $badarg (exit 2, state unchanged)"
+  else bad "refuse $badarg (exit $code): $(cat "$r/state.json")"; fi
+done
+for s in running waiting-limit needs-owner 'done' failed; do "$rs" set "$r" status="$s"; done
+for s in round-12-worker round-3-graded verify final-check summary checklist worktree; do "$rs" set "$r" step="$s"; done
+[ "$("$rs" get "$r" status)" = failed ] && [ "$("$rs" get "$r" step)" = worktree ] && ok "run-state: every status and step name is accepted" || bad "statuses/steps"
+
+# Atomic: the file is replaced by a rename (new inode), no temp file is left, and a reader
+# running alongside many writes always sees complete JSON.
+ino() { node -e 'process.stdout.write(String(require("fs").statSync(process.argv[1]).ino))' "$1"; }
+ino1=$(ino "$r/state.json")
+"$rs" set "$r" step=plan
+ino2=$(ino "$r/state.json")
+[ "$ino1" != "$ino2" ] && ok "run-state: set replaces state.json by rename (temp file plus mv)" || bad "same inode $ino1"
+( for i in $(seq 1 60); do "$rs" set "$r" round="$i" step="round-$i-worker"; done ) &
+writer=$!
+torn=0; reads=0
+while kill -0 "$writer" 2>/dev/null; do
+  node -e 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))' "$r/state.json" 2>/dev/null || torn=$((torn+1))
+  reads=$((reads+1))
+done
+wait "$writer"
+leftover=$(find "$r" -name '*.tmp*' | wc -l | tr -d ' ')
+[ "$torn" -eq 0 ] && [ "$reads" -gt 0 ] && [ "$leftover" -eq 0 ] && [ "$("$rs" get "$r" round)" = 60 ] \
+  && ok "run-state: $reads reads during 60 writes all parsed; no temp file left" || bad "atomic: torn=$torn reads=$reads leftover=$leftover"
+
+echo '{not json' > "$r/state.json"
+set +e; "$rs" set "$r" step=plan >/dev/null 2>&1; code=$?; set -e
+[ "$code" -eq 2 ] && [ "$(cat "$r/state.json")" = '{not json' ] && ok "run-state: a malformed state.json is refused, not overwritten" || bad "malformed (exit $code)"
+
+# ======================= run-state.sh: the lock =======================
+host=$(hostname)
+r="$tmp/rs-lock"; mkdir -p "$r"
+sleep 300 & live=$!; bgpids+=("$live"); disown "$live" 2>/dev/null || true
+"$rs" lock "$r" --pid "$live"
+[ -d "$r/.lock" ] && grep -q "pid=$live" "$r/.lock/owner" && grep -q "host=$host" "$r/.lock/owner" && grep -q '^started=[0-9]' "$r/.lock/owner" \
+  && ok "lock: mkdir-based .lock holds the pid, the host and a start time" || bad "lock contents: $(cat "$r/.lock/owner" 2>&1)"
+"$rs" lock "$r" --pid "$live" && ok "lock: taking it again with the same pid succeeds" || bad "re-lock same pid"
+set +e; out=$("$rs" lock "$r" --pid $$ 2>&1); code=$?; set -e
+[ "$code" -eq 3 ] && grep -q "run is already being worked on" <<< "$out" && ok "lock: a live lock refuses a second taker with 'run is already being worked on'" \
+  || bad "live lock (exit $code): $out"
+set +e; "$rs" unlock "$r" --pid $$ >/dev/null 2>&1; set -e
+[ -d "$r/.lock" ] && ok "unlock: another pid cannot release the lock" || bad "foreign unlock removed the lock"
+"$rs" unlock "$r" --pid "$live"
+[ ! -e "$r/.lock" ] && ok "unlock: the owner releases it" || bad "unlock"
+
+# Stale: a dead pid on this host.
+( exit 0 ) & dead=$!; wait "$dead" || true
+mkdir -p "$r/.lock"; printf 'pid=%s\nhost=%s\nstarted=%s\npstart=x\n' "$dead" "$host" "$(date +%s)" > "$r/.lock/owner"
+set +e; out=$("$rs" lock "$r" --pid "$live" 2>&1); code=$?; set -e
+[ "$code" -eq 0 ] && grep -q "pid=$live" "$r/.lock/owner" && grep -qi "stale" <<< "$out" && grep -qi "stale" "$r/lock.log" \
+  && ok "lock: a dead pid's lock is taken over with a note (stderr and lock.log)" || bad "stale dead pid (exit $code): $out"
+"$rs" unlock "$r" --pid "$live"
+# Another host: kept while younger than 6 h, taken over when older.
+mkdir -p "$r/.lock"; printf 'pid=1\nhost=elsewhere.example\nstarted=%s\npstart=x\n' "$(( $(date +%s) - 3600 ))" > "$r/.lock/owner"
+set +e; out=$("$rs" lock "$r" --pid "$live" 2>&1); code=$?; set -e
+[ "$code" -eq 3 ] && ok "lock: another host's lock younger than 6 h is respected" || bad "other host young (exit $code): $out"
+printf 'pid=1\nhost=elsewhere.example\nstarted=%s\npstart=x\n' "$(( $(date +%s) - 7*3600 ))" > "$r/.lock/owner"
+set +e; out=$("$rs" lock "$r" --pid "$live" 2>&1); code=$?; set -e
+[ "$code" -eq 0 ] && grep -q "pid=$live" "$r/.lock/owner" && ok "lock: another host's lock older than 6 h is taken over" || bad "other host old (exit $code): $out"
+"$rs" unlock "$r" --pid "$live"
+# A reused pid (alive, but a different process start time) counts as stale.
+mkdir -p "$r/.lock"; printf 'pid=%s\nhost=%s\nstarted=%s\npstart=Thu Jan  1 00:00:00 1970\n' "$live" "$host" "$(date +%s)" > "$r/.lock/owner"
+set +e; out=$("$rs" lock "$r" --pid $$ 2>&1); code=$?; set -e
+[ "$code" -eq 0 ] && grep -q "pid=$$" "$r/.lock/owner" && ok "lock: a live pid with another process start time (reused pid) is stale" || bad "reused pid (exit $code): $out"
+"$rs" unlock "$r" --pid $$
+
+# ======================= run-state.sh: pick =======================
+runs="$tmp/pick-runs"; mkdir -p "$runs"
+mk() { mkdir -p "$runs/$1"; "$rs" set "$runs/$1" status="$2" top="$3" step=plan; sleep 1; }
+mk a-old running /repo/one
+mk b-done 'done' /repo/one
+mk c-other waiting-limit /repo/two
+mk d-new waiting-limit /repo/one
+out=$("$rs" pick "$runs" --top /repo/one)
+[ "$out" = "$(printf '%s\n%s' "$runs/d-new" "$runs/a-old")" ] && ok "pick: unfinished runs of this repo, newest first; done and other repos left out" || bad "pick: $out"
+out=$("$rs" pick "$runs" --top /repo/none)
+[ -z "$out" ] && ok "pick: no unfinished run for a repo prints nothing" || bad "pick none: $out"
+
+# ======================= run-state.sh: resume point =======================
+g() { git -C "$1" -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false "${@:2}"; }
+top="$tmp/proj"; git init -q "$top"; echo a > "$top/a.txt"; g "$top" add a.txt; g "$top" commit -qm base
+mkrun() { # mkrun <dir>: a run folder with a real worktree, base and round 1 committed and recorded
+  local run=$1
+  mkdir -p "$run/rounds/1" "$run/rounds/2"; echo null > "$run/identity.json"
+  g "$top" rev-parse HEAD > "$run/base.txt"
+  g "$top" worktree add -q -b "surrogent/$(basename "$run")" "$run/worktree" "$(cat "$run/base.txt")"
+  echo r1 > "$run/worktree/a.txt"; g "$run/worktree" commit -qam "round 1"
+  echo '{"action":"continue","reason":"first-round"}' > "$run/rounds/1/next.json"
+  "$rs" set "$run" status=running top="$top" step=round-1-graded round=1 head="$(g "$run/worktree" rev-parse HEAD)"
+}
+run="$tmp/resume-a"; mkrun "$run"
+r1=$(g "$run/worktree" rev-parse HEAD)
+echo r2 > "$run/worktree/a.txt"; g "$run/worktree" commit -qam "round 2"
+echo half > "$run/worktree/a.txt"; echo junk > "$run/worktree/untracked.txt"; echo partial > "$run/rounds/2/worker-notes.md"
+"$rs" set "$run" step=round-2-worker round=2
+set +e; out=$("$rs" resume "$run" 2>"$tmp/resume.err"); code=$?; set -e
+[ "$code" -eq 0 ] && [ "$out" = "round 2" ] && [ "$(g "$run/worktree" rev-parse HEAD)" = "$r1" ] \
+  && [ -z "$(g "$run/worktree" status --porcelain)" ] && [ ! -e "$run/worktree/untracked.txt" ] && [ "$(cat "$run/worktree/a.txt")" = r1 ] \
+  && ok "resume: at round-2-worker the worktree is reset to round 1's commit and cleaned; round 2 is redone" \
+  || bad "resume mid-round (exit $code): $out; $(cat "$tmp/resume.err"); head $(g "$run/worktree" rev-parse HEAD) vs $r1; $(g "$run/worktree" status --porcelain)"
+[ ! -e "$run/rounds/2" ] && ls -d "$run"/rounds/2.discarded-* >/dev/null 2>&1 && [ "$("$rs" get "$run" step)" = round-1-graded ] \
+  && ok "resume: the unrecorded round's folder is moved aside and the state points at the last recorded round" \
+  || bad "discarded folder/state: $(ls "$run/rounds"); step $("$rs" get "$run" step)"
+[ "$(cat "$top/a.txt")" = a ] && [ -z "$(g "$top" status --porcelain)" ] && ok "resume: the owner's checkout is untouched" || bad "owner checkout changed"
+
+# A recorded round is never redone: round-2-graded goes on with round 3 (continue) or the summary (finish).
+run="$tmp/resume-b"; mkrun "$run"
+echo r2 > "$run/worktree/a.txt"; g "$run/worktree" commit -qam "round 2"; r2=$(g "$run/worktree" rev-parse HEAD)
+echo '{"action":"continue","reason":"below-ten"}' > "$run/rounds/2/next.json"
+"$rs" set "$run" step=round-2-graded round=2 head="$r2"
+out=$("$rs" resume "$run")
+[ "$out" = "round 3" ] && [ "$(g "$run/worktree" rev-parse HEAD)" = "$r2" ] && [ -d "$run/rounds/2" ] \
+  && ok "resume: at round-2-graded (continue) it goes on with round 3, keeping round 2" || bad "graded continue: $out"
+echo '{"action":"finish","reason":"ten"}' > "$run/rounds/2/next.json"
+out=$("$rs" resume "$run")
+[ "$out" = "summary" ] && [ "$(g "$run/worktree" rev-parse HEAD)" = "$r2" ] && ok "resume: at round-2-graded (finish) it goes on with the summary" || bad "graded finish: $out"
+# A round started after the last recorded one (worker interrupted before its step was saved).
+echo '{"action":"continue","reason":"below-ten"}' > "$run/rounds/2/next.json"
+mkdir -p "$run/rounds/3"; echo r3 > "$run/worktree/a.txt"; g "$run/worktree" commit -qam "round 3 partial"
+out=$("$rs" resume "$run" 2>/dev/null)
+[ "$out" = "round 3" ] && [ "$(g "$run/worktree" rev-parse HEAD)" = "$r2" ] && [ ! -e "$run/rounds/3" ] \
+  && ok "resume: a round started but not saved at all is also thrown away" || bad "unsaved round: $out"
+for pair in "plan:checklist" "checklist:worktree" "summary:lessons"; do
+  "$rs" set "$run" step="${pair%%:*}"
+  out=$("$rs" resume "$run")
+  [ "$out" = "${pair#*:}" ] && ok "resume: after ${pair%%:*} comes ${pair#*:}" || bad "after ${pair%%:*}: $out"
+done
+# The reset never runs outside <run>/worktree: a worktree that is a symlink elsewhere is refused.
+run="$tmp/resume-c"; mkdir -p "$run"; ln -s "$top" "$run/worktree"
+"$rs" set "$run" step=round-1-worker round=1 head="$(g "$top" rev-parse HEAD)"
+echo dirty > "$top/a.txt"
+set +e; out=$("$rs" resume "$run" 2>&1); code=$?; set -e
+[ "$code" -eq 2 ] && [ "$(cat "$top/a.txt")" = dirty ] && ok "resume: refuses to reset a worktree that is not the run's own folder" || bad "symlinked worktree (exit $code): $out"
+g "$top" checkout -q -- a.txt
+
+# ======================= surrogent-run: the launcher =======================
+stub="$tmp/stub"; mkdir -p "$stub/bin"
+cat > "$stub/bin/claude" <<'EOF'
+#!/usr/bin/env bash
+# Fake claude: records its argv, cwd and the environment the launcher sets, then sources
+# the scenario file for this call number (which prints stream-json and exits).
+d=$STUB_DIR
+n=$(( $(cat "$d/count" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$d/count"
+{ echo "--- call $n"; echo "cwd=$PWD"
+  for v in SURROGENT_UNATTENDED SURROGENT_CHECKS_APPROVED CLAUDE_CODE_RETRY_WATCHDOG CLAUDE_CODE_RETRY_WATCHDOG_MAX_USAGE_LIMIT_WAIT_MS SURROGENT_LOCK_PID; do
+    echo "$v=${!v-}"; done
+  for a in "$@"; do echo "arg=$a"; done; } >> "$d/argv.log"
+if [ -f "$d/$n.sh" ]; then . "$d/$n.sh"; fi
+exit 0
+EOF
+chmod +x "$stub/bin/claude"
+# Fake sleep: logs the seconds, keeps a copy of waiting.json, and moves the fake clock on.
+cat > "$stub/bin/fake-sleep" <<'EOF'
+#!/usr/bin/env bash
+echo "$1" >> "$STUB_DIR/sleeps.log"
+k=$(wc -l < "$STUB_DIR/sleeps.log" | tr -d ' ')
+cp "$HOME/.surrogent/waiting.json" "$STUB_DIR/waiting-at-sleep-$k.json" 2>/dev/null || true
+for f in "$HOME"/.surrogent/runs/*/state.json; do
+  [ -f "$f" ] && cp "$f" "$STUB_DIR/state-at-sleep-$k-$(basename "$(dirname "$f")").json"
+done
+echo $(( $(cat "$STUB_DIR/clock") + $1 )) > "$STUB_DIR/clock"
+if [ -f "$STUB_DIR/sleep-$k.sh" ]; then . "$STUB_DIR/sleep-$k.sh"; fi
+EOF
+chmod +x "$stub/bin/fake-sleep"
+
+sur="$HOME/.surrogent"
+mkdir -p "$sur"; echo '{"permissions":{}}' > "$sur/unattended-settings.json"
+proj="$tmp/project"; git init -q "$proj"
+proj=$(cd "$proj" && pwd -P)
+
+# scenario: a fresh stub folder, a clock at <epoch> and a time zone.
+scenario() {
+  rm -rf "$stub/s"; mkdir -p "$stub/s"; export STUB_DIR="$stub/s"
+  echo "$1" > "$STUB_DIR/clock"; export SURROGENT_NOW="$STUB_DIR/clock"
+  export SURROGENT_SLEEP_CMD="$stub/bin/fake-sleep" TZ="$2"
+  rm -rf "$sur/runs" "$sur/waiting.json"
+}
+# Helpers for scenario files: stream-json events.
+cat > "$stub/events.sh" <<'EOF'
+ev_init() { printf '{"type":"system","subtype":"init","session_id":"%s","cwd":"%s"}\n' "$1" "$PWD"; }
+ev_tool() { node -e 'console.log(JSON.stringify({type:"user",message:{content:[{type:"tool_result",content:process.argv[1]}]}}))' "$1"; }
+ev_retry() { printf '{"type":"system","subtype":"api_retry","attempt":1,"max_retries":10,"retry_delay_ms":1000,"error_status":429,"error":"rate_limit","session_id":"%s"}\n' "$1"; }
+ev_result() { node -e 'console.log(JSON.stringify({type:"result",subtype:process.argv[3]==="1"?"error_during_execution":"success",is_error:process.argv[3]==="1",result:process.argv[2],session_id:process.argv[1]}))' "$1" "$2" "$3"; }
+# new_run <name>: the skill's step 1: makes the run folder, saves its state, prints the line.
+new_run() { RUN="$HOME/.surrogent/runs/$1"; mkdir -p "$RUN/rounds"
+  "$SCRIPTS/run-state.sh" lock "$RUN" --pid "$SURROGENT_LOCK_PID" || exit 9
+  "$SCRIPTS/run-state.sh" set "$RUN" status=running step=plan round=0 top="$PWD"
+  ev_tool "SURROGENT_RUN=$RUN"; }
+set_state() { "$SCRIPTS/run-state.sh" set "$RUN" "$@"; }
+EOF
+export SCRIPTS="$scripts"
+sc() { # sc <n> <body>: the scenario file for call n
+  { echo ". '$stub/events.sh'"; printf '%s\n' "$2"; } > "$STUB_DIR/$1.sh"; }
+launch() { # launch <args...>: runs the launcher; sets code, out
+  set +e; out=$(cd "$proj" && PATH="$stub/bin:$PATH" "$launcher" "$@" 2>&1); code=$?; set -e; }
+calls() { cat "$STUB_DIR/count" 2>/dev/null || echo 0; }
+callargs() { awk -v n="$1" '/^--- call /{c=$3} c==n && /^arg=/{sub(/^arg=/,""); print}' "$STUB_DIR/argv.log"; }
+callenv() { awk -v n="$1" -v k="$2" '/^--- call /{c=$3} c==n && index($0, k"=")==1{sub(/^[^=]*=/,""); print}' "$STUB_DIR/argv.log"; }
+sleeps() { tr '\n' ' ' < "$STUB_DIR/sleeps.log" 2>/dev/null | sed 's/ $//'; }
+flags_ok() { local a; a=$(callargs "$1")
+  grep -qxF -- "--settings" <<< "$a" && grep -qxF -- "$sur/unattended-settings.json" <<< "$a" && grep -qxF -- "--add-dir" <<< "$a" \
+  && grep -qxF -- "$sur/runs" <<< "$a" && grep -qxF -- "--strict-mcp-config" <<< "$a" && grep -qxF -- "stream-json" <<< "$a" \
+  && grep -qxF -- "--verbose" <<< "$a" && grep -qxF -- "-p" <<< "$a"; }
+
+# --- session limit: waiting-limit with the right resetAt, sleep, resume with --resume <id>, done ---
+scenario "$(epoch 2026-12-05T04:30:00Z)" Asia/Kolkata    # Sat 5 Dec 2026, 10:00 in Kolkata
+sc 1 'ev_init sess-1; new_run 20261205-100000-fix-it
+ev_result sess-1 "You'"'"'ve hit your session limit · resets 3:45pm (Asia/Kolkata)" 1; exit 1'
+sc 2 'RUN="$HOME/.surrogent/runs/20261205-100000-fix-it"; ev_init sess-1; set_state status=done step=summary outcome=finish
+ev_result sess-1 "done" 0; exit 0'
+launch "fix the failing test"
+run="$sur/runs/20261205-100000-fix-it"
+w1="$STUB_DIR/waiting-at-sleep-1.json"
+[ "$code" -eq 0 ] && [ "$(calls)" = 2 ] && [ "$("$rs" get "$run" status)" = 'done' ] \
+  && ok "launcher: a session-limit stop ends done after one resume" || bad "session limit (exit $code, calls $(calls)): $out"
+[ "$(sleeps)" = "$(( 5*3600 + 45*60 + 120 ))" ] && ok "launcher: it sleeps until the reset plus 2 minutes (20820 s)" || bad "sleeps: $(sleeps)"
+[ -f "$w1" ] && [ "$(field "$(cat "$w1")" 'j.length')" = 1 ] && [ "$(field "$(cat "$w1")" 'j[0].run')" = "$run" ] \
+  && [ "$(field "$(cat "$w1")" 'j[0].resetAt')" = "2026-12-05T10:15:00.000Z" ] && [ "$(field "$(cat "$w1")" 'j[0].sessionId')" = sess-1 ] \
+  && ok "launcher: while it sleeps, waiting.json holds the run, its session and resetAt 15:45 Kolkata" || bad "waiting.json during sleep: $(cat "$w1" 2>&1)"
+st="$STUB_DIR/state-at-sleep-1-20261205-100000-fix-it.json"
+[ -f "$st" ] && [ "$(field "$(cat "$st")" j.status)" = waiting-limit ] && [ "$(field "$(cat "$st")" j.resetAt)" = "2026-12-05T10:15:00.000Z" ] \
+  && ok "launcher: state.json said waiting-limit with resetAt during the wait" || bad "state at limit: $(cat "$st" 2>&1)"
+a2=$(callargs 2)
+grep -qxF -- "--resume" <<< "$a2" && [ "$(grep -A1 -xF -- "--resume" <<< "$a2" | tail -1)" = sess-1 ] \
+  && grep -qxF "Continue the surrogent run 20261205-100000-fix-it from its saved state." <<< "$a2" \
+  && ok "launcher: the resume is claude -p --resume <session> \"Continue the surrogent run <run> from its saved state.\"" || bad "resume args: $a2"
+flags_ok 1 && flags_ok 2 && ok "launcher: both calls carry the unattended flags (settings, add-dir, strict MCP, stream-json, verbose)" || bad "flags: $(callargs 1) / $a2"
+grep -qF "fix the failing test" <<< "$(callargs 1)" && ! grep -qxF -- "--resume" <<< "$(callargs 1)" \
+  && ok "launcher: the first call passes the task and starts a new session" || bad "task in prompt: $(callargs 1)"
+[ "$(callenv 1 SURROGENT_UNATTENDED)" = 1 ] && [ "$(callenv 2 SURROGENT_UNATTENDED)" = 1 ] && [ "$(callenv 1 SURROGENT_CHECKS_APPROVED)" = 1 ] \
+  && [ "$(callenv 1 CLAUDE_CODE_RETRY_WATCHDOG)" = 1 ] && [ "$(callenv 1 CLAUDE_CODE_RETRY_WATCHDOG_MAX_USAGE_LIMIT_WAIT_MS)" = 21600000 ] \
+  && ok "launcher: SURROGENT_UNATTENDED, SURROGENT_CHECKS_APPROVED and the retry watchdog with a 6 h cap are set" || bad "env: $(cat "$STUB_DIR/argv.log")"
+[ "$(awk '/^cwd=/{print; exit}' "$STUB_DIR/argv.log")" = "cwd=$proj" ] && ok "launcher: claude runs in the repository" || bad "cwd: $(grep cwd= "$STUB_DIR/argv.log")"
+[ "$("$rs" get "$run" sessionId)" = sess-1 ] && ok "launcher: the session id is saved in state.json" || bad "sessionId: $(cat "$run/state.json")"
+[ "$(field "$(cat "$sur/waiting.json")" 'j.length')" = 0 ] && [ ! -e "$run/.lock" ] \
+  && ok "launcher: when done, the run leaves waiting.json and its lock is released" || bad "after done: $(cat "$sur/waiting.json"); lock $(ls -a "$run")"
+grep -q "done" <<< "$out" && ok "launcher: it prints the outcome" || bad "outcome: $out"
+
+# --- weekly limit with a weekday: the next such weekday at that time, in the local time zone ---
+scenario "$(epoch 2026-12-05T15:00:00Z)" America/New_York  # Sat 5 Dec 2026, 10:00 in New York
+sc 1 'ev_init sess-w; new_run 20261205-weekly
+ev_result sess-w "You'"'"'ve hit your weekly limit · resets Mon 12:00am" 1; exit 1'
+sc 2 'RUN="$HOME/.surrogent/runs/20261205-weekly"; set_state status=done step=summary; ev_result sess-w ok 0'
+launch "weekly task"
+w1="$STUB_DIR/waiting-at-sleep-1.json"
+[ "$code" -eq 0 ] && [ "$(field "$(cat "$w1")" 'j[0].resetAt')" = "2026-12-07T05:00:00.000Z" ] \
+  && [ "$(sleeps)" = "$(( $(epoch 2026-12-07T05:00:00Z) + 120 - $(epoch 2026-12-05T15:00:00Z) ))" ] \
+  && ok "launcher: 'resets Mon 12:00am' on a Saturday is Monday 00:00 New York time (05:00Z), slept until then plus 2 minutes" \
+  || bad "weekly (exit $code): $(cat "$w1" 2>&1); sleeps $(sleeps); $out"
+
+# The reset-time parser on its own (the launcher's --parse-reset, for tests).
+pr() { (export SURROGENT_NOW="$1" TZ="$2"; "$launcher" --parse-reset "$3" 2>/dev/null | awk '{print $2}'); }
+sat_kol=$(epoch 2026-12-05T04:30:00Z)
+for c in \
+  "$sat_kol|Asia/Kolkata|You've hit your session limit · resets 4pm|2026-12-05T10:30:00.000Z|no minutes" \
+  "$sat_kol|Asia/Kolkata|You've hit your session limit · resets 9:15am|2026-12-06T03:45:00.000Z|already past today: tomorrow" \
+  "$sat_kol|Asia/Kolkata|You’ve hit your Opus limit · resets 11:30pm · progress saved|2026-12-05T18:00:00.000Z|curly apostrophe, a suffix after the time" \
+  "$sat_kol|Asia/Kolkata|You've hit your Sonnet limit · resets 3:45pm (America/New_York)|2026-12-05T20:45:00.000Z|a parseable time zone is used" \
+  "$sat_kol|Asia/Kolkata|You've hit your session limit · resets 3:45pm (Mars/Olympus)|2026-12-05T10:15:00.000Z|an unparseable time zone is ignored" \
+  "$sat_kol|Asia/Kolkata|You've hit your weekly limit · resets Sat 9am|2026-12-12T03:30:00.000Z|today's weekday already past: next week" \
+  "$sat_kol|Asia/Kolkata|You've hit your weekly limit · resets Saturday 11am|2026-12-05T05:30:00.000Z|today's weekday still ahead: today" \
+  "$sat_kol|Asia/Kolkata|You've hit your 5-hour limit · resets Dec 8, 12am (Asia/Kolkata)|2026-12-07T18:30:00.000Z|month and day (this build's form beyond 24 h)" \
+  "$sat_kol|Asia/Kolkata|You've hit your weekly limit · resets Jan 2, 2027, 9:30am|2027-01-02T04:00:00.000Z|month, day and year" \
+  "$sat_kol|Asia/Kolkata|You've hit your weekly limit · resets Jan 2, 9:30am|2027-01-02T04:00:00.000Z|a month and day already past this year: next year" \
+  "$(epoch 2026-03-07T15:00:00Z)|America/New_York|You've hit your weekly limit · resets Mon 12:00am|2026-03-09T04:00:00.000Z|across the start of daylight saving time" \
+  ; do
+  IFS='|' read -r now tz text want what <<< "$c"
+  got=$(pr "$now" "$tz" "$text")
+  [ "$got" = "$want" ] && ok "parse-reset: $what" || bad "parse-reset $what: '$text' -> '$got', want $want"
+done
+for text in "You've hit your session limit" "You've hit your session limit · resets soon" "You've hit your monthly spend limit."; do
+  set +e; (export SURROGENT_NOW="$sat_kol" TZ=Asia/Kolkata; "$launcher" --parse-reset "$text" >/dev/null 2>&1); code=$?; set -e
+  [ "$code" -eq 1 ] && ok "parse-reset: no reset time in '$text' (exit 1)" || bad "parse-reset unreadable '$text' (exit $code)"
+done
+
+# --- unreadable limit message: 30-minute retries ---
+scenario "$sat_kol" Asia/Kolkata
+sc 1 'ev_init sess-u; new_run 20261205-unread; ev_result sess-u "You'"'"'ve hit your session limit" 1; exit 1'
+sc 2 'ev_init sess-u; ev_result sess-u "You'"'"'ve hit your session limit · resets soon" 1; exit 1'
+sc 3 'RUN="$HOME/.surrogent/runs/20261205-unread"; set_state status=done step=summary; ev_result sess-u ok 0'
+launch "unreadable"
+run="$sur/runs/20261205-unread"
+[ "$code" -eq 0 ] && [ "$(calls)" = 3 ] && [ "$(sleeps)" = "1800 1800" ] && [ "$("$rs" get "$run" status)" = 'done' ] \
+  && grep -qxF -- "sess-u" <<< "$(callargs 3)" \
+  && ok "launcher: an unreadable reset time retries every 30 minutes, resuming the session" || bad "unreadable (exit $code, calls $(calls), sleeps $(sleeps)): $out"
+[ "$(field "$(cat "$STUB_DIR/waiting-at-sleep-1.json")" 'j[0].resetAt')" = null ] \
+  && [ "$(field "$(cat "$STUB_DIR/state-at-sleep-1-20261205-unread.json")" j.status)" = waiting-limit ] \
+  && ok "launcher: with no reset time the run still waits as waiting-limit, resetAt null" || bad "unreadable waiting: $(cat "$STUB_DIR/waiting-at-sleep-1.json")"
+
+# --- a rate_limit api_retry event and a non-zero exit, without the limit text ---
+scenario "$sat_kol" Asia/Kolkata
+sc 1 'ev_init sess-r; new_run 20261205-retry; ev_retry sess-r; ev_retry sess-r; ev_result sess-r "API Error: Request rejected (429)" 1; exit 1'
+sc 2 'RUN="$HOME/.surrogent/runs/20261205-retry"; set_state status=done step=summary; ev_result sess-r ok 0'
+launch "rate limited"
+[ "$code" -eq 0 ] && [ "$(sleeps)" = 1800 ] && ok "launcher: rate_limit api_retry events before a failed end count as a usage-limit stop" || bad "api_retry (exit $code, sleeps $(sleeps)): $out"
+
+# --- generic failure: 3 resumes with backoff, then failed ---
+scenario "$sat_kol" Asia/Kolkata
+sc 1 'ev_init sess-g; new_run 20261205-generic; ev_result sess-g "API Error: 500 Internal server error" 1; exit 1'
+for n in 2 3 4; do sc "$n" 'ev_init sess-g; echo "boom" >&2; exit 1'; done
+launch "generic"
+run="$sur/runs/20261205-generic"
+[ "$code" -eq 1 ] && [ "$(calls)" = 4 ] && [ "$(sleeps)" = "60 120 240" ] && [ "$("$rs" get "$run" status)" = failed ] \
+  && grep -qxF -- "--resume" <<< "$(callargs 4)" \
+  && ok "launcher: a generic failure is resumed 3 times with backoff (60, 120, 240 s), then the run is failed" || bad "generic (exit $code, calls $(calls), sleeps $(sleeps)): $out; $(cat "$run/state.json")"
+[ ! -e "$run/.lock" ] && ok "launcher: the lock is released after failing" || bad "lock left after failure"
+
+# --- two launchers on one run; a stale lock is taken over ---
+scenario "$sat_kol" Asia/Kolkata
+run="$sur/runs/20261205-busy"; mkdir -p "$run"
+"$rs" set "$run" status=running step=round-1-graded round=1 top="$proj" sessionId=sess-b
+"$rs" lock "$run" --pid "$live"
+launch --resume 20261205-busy
+[ "$code" -eq 4 ] && grep -q "run is already being worked on" <<< "$out" && [ "$(calls)" = 0 ] \
+  && ok "launcher: a second launcher on a run that is being worked on exits, saying so, without starting claude" || bad "busy (exit $code, calls $(calls)): $out"
+"$rs" unlock "$run" --pid "$live"
+( exit 0 ) & dead=$!; wait "$dead" || true
+mkdir -p "$run/.lock"; printf 'pid=%s\nhost=%s\nstarted=%s\npstart=x\n' "$dead" "$host" "$(date +%s)" > "$run/.lock/owner"
+sc 1 'RUN="$HOME/.surrogent/runs/20261205-busy"; set_state status=done step=summary; ev_result sess-b ok 0'
+launch --resume "$run"
+[ "$code" -eq 0 ] && [ "$(calls)" = 1 ] && grep -qi "stale" <<< "$out" && grep -qxF -- "sess-b" <<< "$(callargs 1)" \
+  && [ "$(callenv 1 SURROGENT_LOCK_PID)" != "" ] && [ ! -e "$run/.lock" ] \
+  && ok "launcher: a stale lock (dead pid) is taken over with a note, and the run resumes its session" || bad "stale takeover (exit $code, calls $(calls)): $out"
+
+# --- simulated reboot: killed while sleeping, the run stays in waiting.json; --resume-all ---
+scenario "$sat_kol" Asia/Kolkata
+sc 1 'ev_init sess-a; new_run 20261205-reboot-a; ev_result sess-a "You'"'"'ve hit your session limit · resets 11am" 1; exit 1'
+echo 'kill -9 "$PPID"' > "$STUB_DIR/sleep-1.sh"      # the machine goes down during the wait
+launch "reboot a"
+runa="$sur/runs/20261205-reboot-a"
+[ "$code" -ne 0 ] && [ "$("$rs" get "$runa" status)" = waiting-limit ] && [ "$(field "$(cat "$sur/waiting.json")" 'j.map(e=>e.run).join()')" = "$runa" ] \
+  && ok "reboot: a launcher killed while sleeping leaves the run waiting-limit and in waiting.json" || bad "killed launcher (exit $code): $out; $(cat "$sur/waiting.json" 2>&1)"
+# A second waiting run, due only later.
+runb="$sur/runs/20261205-reboot-b"; mkdir -p "$runb"
+"$rs" set "$runb" status=waiting-limit step=round-1-graded round=1 top="$proj" sessionId=sess-bb resetAt=2026-12-05T06:30:00.000Z
+node -e 'const fs=require("fs");const [f,run]=process.argv.slice(1);const w=JSON.parse(fs.readFileSync(f,"utf8"));
+  w.push({run,sessionId:"sess-bb",resetAt:"2026-12-05T06:30:00.000Z",resumeAt:Date.parse("2026-12-05T06:32:00Z")/1000});fs.writeFileSync(f,JSON.stringify(w))' "$sur/waiting.json" "$runb"
+rm -f "$STUB_DIR/count" "$STUB_DIR/argv.log" "$STUB_DIR/sleeps.log" "$STUB_DIR"/sleep-*.sh "$STUB_DIR"/*-at-sleep-*.json "$STUB_DIR"/[0-9]*.sh
+epoch 2026-12-05T05:45:00Z > "$STUB_DIR/clock"          # 11:15 Kolkata, after a's reset (11:00) plus 2 minutes
+sc 1 'RUN="$HOME/.surrogent/runs/20261205-reboot-a"; set_state status=done step=summary; ev_result sess-a ok 0'
+sc 2 'RUN="$HOME/.surrogent/runs/20261205-reboot-b"; set_state status=done step=summary; ev_result sess-bb ok 0'
+launch --resume-all
+[ "$code" -eq 0 ] && [ "$(calls)" = 2 ] && grep -qxF -- "sess-a" <<< "$(callargs 1)" && grep -qxF -- "sess-bb" <<< "$(callargs 2)" \
+  && ok "resume-all: the due run is resumed first (its stale lock taken over), the other one after" || bad "resume-all (exit $code, calls $(calls)): $out"
+[ "$(sleeps)" = "$(( $(epoch 2026-12-05T06:32:00Z) - $(epoch 2026-12-05T05:45:00Z) ))" ] \
+  && [ "$(field "$(cat "$STUB_DIR/waiting-at-sleep-1.json")" 'j.map(e=>e.run).join()')" = "$runb" ] \
+  && ok "resume-all: the run not yet due is skipped until its reset plus 2 minutes" || bad "resume-all sleep: $(sleeps); $(cat "$STUB_DIR/waiting-at-sleep-1.json" 2>&1)"
+[ "$(field "$(cat "$sur/waiting.json")" 'j.length')" = 0 ] && [ "$("$rs" get "$runa" status)" = 'done' ] && [ "$("$rs" get "$runb" status)" = 'done' ] \
+  && ok "resume-all: both runs end done and waiting.json is empty" || bad "resume-all end: $(cat "$sur/waiting.json")"
+launch --resume-all
+[ "$code" -eq 0 ] && [ "$(calls)" = 2 ] && ok "resume-all: with nothing waiting it exits at once" || bad "resume-all empty (exit $code): $out"
+
+# --- usage errors ---
+launch
+[ "$code" -eq 2 ] && ok "launcher: no task exits 2 with usage" || bad "no args (exit $code): $out"
+mv "$sur/unattended-settings.json" "$sur/settings.off"
+launch "a task"
+[ "$code" -eq 2 ] && grep -q "unattended-settings.json" <<< "$out" && grep -q "README" <<< "$out" \
+  && ok "launcher: a missing unattended settings file is reported with the README pointer" || bad "no settings (exit $code): $out"
+mv "$sur/settings.off" "$sur/unattended-settings.json"
+
+echo "$pass passed, $failn failed"
+[ "$failn" -eq 0 ]
