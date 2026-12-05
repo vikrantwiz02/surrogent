@@ -1,8 +1,10 @@
 # Surrogent
 
-Surrogent does coding work for you while you are away. You describe a task in plain words. It does the work with the abilities of Claude Code, checks the result against the project's own rules, and keeps improving it until it scores 10/10. Anything that would leave your laptop (a push, a pull request, a comment) waits for your approval, unless measurements show that action type is safe to run on its own.
+Surrogent is a Claude Code skill. It works in any Claude Code, whatever you sign in with: a Pro or Max subscription, a Console login or an API key. Nothing else is needed.
 
-It starts as a Claude Code skill. A desktop app that loads the same skill and profiles comes later.
+It does coding work for you while you are away. You describe a task in plain words. It does the work with the abilities of Claude Code, checks the result against the project's own rules, and keeps improving it until it scores 10/10. Anything that would leave your laptop (a push, a pull request, a comment) waits for your approval, unless measurements show that action type is safe to run on its own. When a usage limit is hit, the run waits for the reset and continues from where it stopped (see "Usage limits").
+
+A desktop app that loads the same skill and profiles comes later.
 
 ## Status
 
@@ -16,7 +18,9 @@ cd surrogent
 ./install.sh
 ```
 
-It needs node 20 or later, pnpm and Claude Code (`claude`). It builds the brain command-line tool, links the skill to `~/.claude/skills/surrogent`, and links `~/.surrogent/public`, `~/.surrogent/config.yaml` and `~/.surrogent/lessons`. Running it again is safe. Anything real already in the way is moved to `<name>.bak-<timestamp>`, never deleted.
+It needs node 20 or later, pnpm and Claude Code (`claude`), signed in any way Claude Code supports. It builds the brain command-line tool, links the skill to `~/.claude/skills/surrogent`, links `~/.surrogent/public`, `~/.surrogent/config.yaml` and `~/.surrogent/lessons`, and links the unattended launcher as `~/.surrogent/bin/surrogent-run` (see "Unattended runs"). Running it again is safe. Anything real already in the way is moved to `<name>.bak-<timestamp>`, never deleted.
+
+`./install.sh --login-item` also adds a macOS login item, `~/Library/LaunchAgents/dev.surrogent.resume.plist`, that runs `surrogent-run --resume-all` at each login, so runs that were waiting for a usage limit when the laptop restarted go on by themselves (output in `~/.surrogent/logs/resume-all.log`). It is never added unless you ask for it, and a later `./install.sh` keeps it. `./install.sh --remove-login-item` removes it (a copy already loaded ends at logout).
 
 If you keep a private overlay (see below), link it too:
 
@@ -26,7 +30,17 @@ If you keep a private overlay (see below), link it too:
 
 The overlay needs a `config.yaml` (copy `config/config.yaml` and add `~/.surrogent/personal/profiles` to `profileDirs`) and may have `profiles/` and `lessons/`. Its config and lessons are used instead of the public ones. Once linked, running `./install.sh` again without `--overlay` keeps it.
 
-Then, in Claude Code inside a repository, run `/surrogent <your task>`. Each run keeps its files in `~/.surrogent/runs/`.
+Then, in Claude Code inside a repository, run `/surrogent <your task>`. Each run keeps its files in `~/.surrogent/runs/`, and saves its progress after every step there (`state.json`), so `/surrogent resume` continues an unfinished run.
+
+## Usage limits
+
+When a session reaches a usage limit (`You've hit your session limit · resets 3:45pm`, or the weekly, Opus or Sonnet limit), the run does not start over:
+
+- **In an interactive session**, turn on `/config` → "Continue automatically at usage limit" (subscription logins, Claude Code 2.1.234 or later). The session then waits at the limit and continues the run by itself after the reset.
+- **Without it**, run `/surrogent resume` in the same repository after the reset (or `/surrogent resume <run>` for a particular run folder). `/surrogent` with no task also offers to resume when the repository has an unfinished run. The run reads its folder again and continues from the last step it completed. A round that was started but not recorded is thrown away (its worktree is reset to the last recorded round) and done again; recorded rounds are never redone.
+- **Unattended**, `surrogent-run` waits for the reset and resumes on its own (next section).
+
+Only one session works on a run at a time: a second one that tries to resume it stops with "run is already being worked on". A lock left by a session that died is taken over.
 
 ## Unattended runs
 
@@ -82,7 +96,7 @@ mkdir -p ~/.surrogent/runs
 SURROGENT_CHECKS_APPROVED=1 claude --settings ~/.surrogent/unattended-settings.json --add-dir ~/.surrogent/runs --strict-mcp-config
 ```
 
-and run `/surrogent <your task>` in it. Or run it headless with the same variable and flags; the run then ends at the first question it would have asked you:
+and run `/surrogent <your task>` in it. Or run it headless with the same variable and flags; the run then ends at the first question it would have asked you, or at a usage limit (`surrogent-run`, below, avoids both):
 
 ```
 SURROGENT_CHECKS_APPROVED=1 claude -p "Use the surrogent skill to <your task>" --settings ~/.surrogent/unattended-settings.json --add-dir ~/.surrogent/runs --strict-mcp-config
@@ -98,14 +112,35 @@ What these settings mean, so you can decide:
 - `SURROGENT_CHECKS_APPROVED=1` means: run each workspace's `checks.sh` without showing it to you first. It covers only those local commands, and the run's `summary.md` says it was used. Every outward action (push, pull request, comment, issue, release) still waits for your explicit yes to that exact item, whatever you set: an unattended run ends with its proposals written to files in the run folder.
 - If you set `SURROGENT_RUN_DIR` to put a run somewhere else, add that folder instead of `~/.surrogent/runs`.
 
-## Keep your API key out of the environment
+### The unattended launcher
 
-Surrogent runs each project's own checks (build, lint, tests), which means running code from someone else's repository. It removes credentials from the checks' environment and sandboxes the usual login files, agent sockets and keychain (with the limits listed under "Security limits" below). One thing no macOS sandbox rule can block: a program running as you can read the environment of your other programs that are not part of macOS itself, `claude` included. If `ANTHROPIC_API_KEY`, `GH_TOKEN`, `NPM_TOKEN`, `AWS_SECRET_ACCESS_KEY` or a similar variable is exported in the shell that starts Claude Code, a project's test script can read it from there. When the checks runner sees such variables it prints a warning naming them (never their values). Set `SURROGENT_REQUIRE_CLEAN_PARENT_ENV=1` to make it refuse to run checks instead.
+`surrogent-run` starts a run headless with the settings and flags above and keeps it going until it ends:
 
-Keep keys out of the environment:
+```
+surrogent-run "<your task>"                 # in the current repository
+surrogent-run --repo <dir> "<your task>"
+surrogent-run --resume <run>                # a folder name in ~/.surrogent/runs, or a path
+surrogent-run --resume-all                  # every run waiting for a usage limit, each once it has reset
+```
 
-- **Claude Code login.** If you sign in with `/login` (a Claude subscription or a Console account), Claude Code already keeps the credential in the macOS Keychain. Just don't also export `ANTHROPIC_API_KEY`.
-- **Anthropic API key.** Store it in the Keychain and let Claude Code fetch it through the `apiKeyHelper` setting, a shell command whose output Claude Code uses as the API key:
+It runs `claude -p` with `--settings ~/.surrogent/unattended-settings.json --add-dir ~/.surrogent/runs --strict-mcp-config --output-format stream-json --verbose`, `SURROGENT_CHECKS_APPROVED=1` and `SURROGENT_UNATTENDED=1` (the skill then never stops to ask: it notes its assumptions and leaves every proposal as a file). It also turns on Claude Code's retry watchdog (`CLAUDE_CODE_RETRY_WATCHDOG=1`) with a 6-hour cap on waiting for a usage limit (`CLAUDE_CODE_RETRY_WATCHDOG_MAX_USAGE_LIMIT_WAIT_MS=21600000`), so a limit that resets within 6 hours is waited out inside the session. The settings file must exist (above).
+
+When `claude` ends, it reads the run's `state.json`:
+
+- **done, needs owner or failed**: it prints the outcome and the path of `summary.md`, and exits (0, 3 or 1).
+- **stopped at a usage limit** (the "You've hit your … limit" message, or rate-limit retries before a failed end): it marks the run `waiting-limit`, adds it to `~/.surrogent/waiting.json`, sleeps until the reset time in the message plus 2 minutes (every 30 minutes when the message has no reset time it can read), and then resumes the same session with `claude -p --resume <session> "Continue the surrogent run <run> from its saved state."` and the same flags.
+- **anything else** with the run unfinished: it resumes after 1, 2 and 4 minutes; after a 4th such end it marks the run `failed`.
+
+Each call's output is kept in the run folder under `launcher/`. If the machine restarts while a run waits, the run stays in `waiting.json`: `surrogent-run --resume-all` (or the login item from `./install.sh --login-item`) resumes each waiting run once its reset has passed, one after the other, and sleeps until the next one is due.
+
+## Keep secrets out of the environment
+
+Surrogent runs each project's own checks (build, lint, tests), which means running code from someone else's repository. It removes credentials from the checks' environment and sandboxes the usual login files, agent sockets and keychain (with the limits listed under "Security limits" below). One thing no macOS sandbox rule can block: a program running as you can read the environment of your other programs that are not part of macOS itself, `claude` included. If `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `GH_TOKEN`, `NPM_TOKEN`, `AWS_SECRET_ACCESS_KEY` or a similar variable is exported in the shell that starts Claude Code, a project's test script can read it from there. When the checks runner sees such variables it prints a warning naming them (never their values), and so does `install.sh`. Set `SURROGENT_REQUIRE_CLEAN_PARENT_ENV=1` to make the checks runner refuse to run checks instead.
+
+Keep secrets out of the environment:
+
+- **Subscription users: just `/login`, export nothing.** If you sign in with `/login` (a Claude subscription or a Console account), Claude Code already keeps the credential in the macOS Keychain. Don't also export `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN`.
+- **API key users.** Store the key in the Keychain and let Claude Code fetch it through the `apiKeyHelper` setting, a shell command whose output Claude Code uses as the API key:
 
   ```
   security add-generic-password -a "$USER" -s claude-code-api-key -w
@@ -144,16 +179,27 @@ What it does not do:
 - **The network is open.** Checks, the agent and the backtest can all reach the internet. A check can send anything it can read to any server.
 - **Linux is partial and untested.** On Linux the sandbox uses `bwrap` if it is installed: a read-only root with writable binds for the same folders, and masks for the credential paths and the per-user runtime folder. Masks and read-only binds only cover paths that exist, so `SURROGENT_CHECKS_REAL_HOME=1` is refused on Linux, and a `.git` a check creates in the work tree is not covered there. It has not been run. Without `bwrap` there is no sandbox on Linux, only a warning.
 - **Not every nested repository is watched.** A nested repository reached through a symlinked folder that git does not track is not fingerprinted.
-- **Other programs' environments are readable on macOS.** A program running as you can read the full environment and command line of your other programs that are not part of macOS, `claude` included. So a key exported in the shell that starts Claude Code is readable by a project's tests, sandbox or not. Keep keys in the Keychain and give Claude Code its key through `apiKeyHelper` ("Keep your API key out of the environment" above). Never pass a secret as a command-line argument.
+- **Other programs' environments are readable on macOS.** A program running as you can read the full environment and command line of your other programs that are not part of macOS, `claude` included. So a key exported in the shell that starts Claude Code is readable by a project's tests, sandbox or not. Sign in with `/login`, or keep an API key in the Keychain and give it to Claude Code through `apiKeyHelper` ("Keep secrets out of the environment" above). Never pass a secret as a command-line argument.
 - **Checks cannot use Docker.** Docker-type daemon sockets (`~/.docker/run`, `~/.colima`, `~/.orbstack`, `~/.rd`, `~/.lima`, `/var/run/docker.sock`, and app sockets under `~/Library/Containers`) are denied, because a container could mount your home and read everything. A project whose tests need Docker runs without those tests. Other daemon sockets, such as a Podman machine socket, are not covered, and on Linux the Docker socket is not blocked.
 - **Commands the agent runs on its own follow Claude Code's permission model.** Only the project's checks and test commands go through the sandbox. Everything else the agent does, such as git (through `safe-git.sh`), reading and editing files, and any command it decides to run, runs as you under Claude Code's permission settings.
-- **The backtest's `claude` is not sandboxed and needs `ANTHROPIC_API_KEY` in its own environment.** It runs in a throwaway HOME with no credentials, MCP servers or `gh` login, but it can read any file you can by absolute path, and a Claude subscription login alone cannot run it. Supply the key from the Keychain for that one command, so it is never exported in your login shell:
+- **The backtest's `claude` is not sandboxed and needs a credential in its own environment.** It runs in a throwaway HOME with no credentials, MCP servers or `gh` login, so it signs in through a variable you pass for that one command (see "Backtest" below), but it can read any file you can by absolute path. While that command runs, the token or key is in the environment of the backtest and of every `claude` it starts, where the checks of the replayed repositories can read it (see above). Use a separate token or key for backtests that you can revoke afterwards, and replay only repositories you are willing to run.
+
+## Backtest
+
+`packages/backtest` replays merged pull requests against the skill and measures how often each layer catches a defect (see [packages/backtest/README.md](packages/backtest/README.md)). Its `claude` runs in a clean HOME, so your `/login` does not reach it. Give it one of these for that one command, read from the Keychain so it is never exported in your login shell:
+
+- **A subscription.** Make a long-lived token once with `claude setup-token`, store it with `security add-generic-password -a "$USER" -s claude-code-oauth-token -w`, then:
+
+  ```
+  CLAUDE_CODE_OAUTH_TOKEN=$(security find-generic-password -s claude-code-oauth-token -w) surrogent-backtest run --tasks <dir>
+  ```
+- **An API key**, stored as in "Keep secrets out of the environment":
 
   ```
   ANTHROPIC_API_KEY=$(security find-generic-password -s claude-code-api-key -w) surrogent-backtest run --tasks <dir>
   ```
 
-  While that command runs, the key is in the environment of the backtest and of every `claude` it starts, where the checks of the replayed repositories can read it (see above). Use a separate API key with a spending limit for backtests, and replay only repositories you are willing to run.
+With neither set, `run` stops and shows both. If both are set, both are passed and Claude Code's own precedence decides. The report shows what each run would cost if billed through the API; that is information, not a limit.
 
 ## Restore on a new laptop
 

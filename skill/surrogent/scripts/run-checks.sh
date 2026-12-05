@@ -146,7 +146,7 @@
 #      *_KEY_ID and *_ENDPOINT, are not counted; AWS_ACCESS_KEY_ID is, as half of a
 #      key pair), and SURROGENT_REQUIRE_CLEAN_PARENT_ENV=1
 #      turns that warning into a refusal (ok false, exitCode 126). The fix is to keep
-#      keys out of the environment: see the README, "Keep your API key out of the
+#      keys out of the environment: see the README, "Keep secrets out of the
 #      environment". Do not put secrets in command-line arguments either.
 #    - Linux: bwrap when installed: the whole filesystem read-only (--ro-bind / /),
 #      /dev as a device bind, writable binds for the same allowlist, read-only binds
@@ -1091,7 +1091,7 @@ while IFS= read -r name; do
   [ -n "${!name:+x}" ] && parent_creds+=("$name")
 done < <(compgen -e)
 if [ ${#parent_creds[@]} -gt 0 ] && [ "$procs_isolated" -eq 0 ]; then
-  creds_msg="credential variables are set in the environment that started the checks: ${parent_creds[*]}. They are removed from the checks' own environment, but the parent processes (claude, your shell) still hold them, and on this system a check can read another process's environment. Keep keys out of the environment instead (README: \"Keep your API key out of the environment\"; macOS Keychain plus Claude Code's apiKeyHelper, gh auth login)."
+  creds_msg="credential variables are set in the environment that started the checks: ${parent_creds[*]}. They are removed from the checks' own environment, but the parent processes (claude, your shell) still hold them, and on this system a check can read another process's environment. Keep keys out of the environment instead (README: \"Keep secrets out of the environment\"; with a subscription, /login and nothing exported; for an API key, the macOS Keychain plus Claude Code's apiKeyHelper; gh auth login)."
   if [ "${SURROGENT_REQUIRE_CLEAN_PARENT_ENV:-}" = "1" ]; then
     echo "run-checks.sh: refused: $creds_msg" >&2
     printf 'run-checks.sh: refused (SURROGENT_REQUIRE_CLEAN_PARENT_ENV=1): credential variables in the parent environment: %s\n' \
