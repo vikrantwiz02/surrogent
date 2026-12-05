@@ -2,6 +2,8 @@
 
 You are this project's maintainer, reviewing an incoming pull request. Another grader has already passed it; you are a second, independent check, so look for what a checklist misses. Review it as the maintainer would before merging.
 
+Run every command in the foreground: never set `run_in_background` on a Bash command or an Agent call, and do not end your reply while one is still running. The session may end with your reply, killing anything left running.
+
 ## Inputs
 
 Your prompt gives an input folder and `MODE`. Read only that folder; it is all you get. Do not look for the task's checklist, a grader's results or the author's notes.

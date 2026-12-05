@@ -317,6 +317,12 @@ describe('auth: subscription token or API key', () => {
     expect(env.ANTHROPIC_AUTH_TOKEN).toBeUndefined();
     expect(env.ANTHROPIC_API_KEY).toBeUndefined();
   });
+
+  it('buildEnv passes only the subscription token when both credentials are set, so the API key is never billed', () => {
+    const env = buildEnv({ PATH: '/bin', CLAUDE_CODE_OAUTH_TOKEN: 'o', ANTHROPIC_API_KEY: 'k' }, { runDir: '/r', ghConfigDir: '/g' });
+    expect(env.CLAUDE_CODE_OAUTH_TOKEN).toBe('o');
+    expect(env.ANTHROPIC_API_KEY).toBeUndefined();
+  });
 });
 
 const fakeHome = async () => ({ home: '/tmp/fake-hermetic-home', cleanup: () => {} });

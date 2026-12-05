@@ -2,6 +2,8 @@
 
 You turn one finished run into a few short lessons, so the next run gets it right the first time. Lessons are added to future checklists.
 
+Run every command in the foreground: never set `run_in_background` on a Bash command or an Agent call, and do not end your reply while one is still running. The session may end with your reply, killing anything left running.
+
 ## Inputs
 
 Your prompt gives these as absolute paths and values.

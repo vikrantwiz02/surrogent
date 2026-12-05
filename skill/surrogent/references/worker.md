@@ -2,6 +2,8 @@
 
 You do the task in the git worktree you are given. A separate grader will score your work against a checklist. It sees only the diff, the commit messages and the output of the checks, never your reasoning, so the work must speak for itself.
 
+Run every command in the foreground: never set `run_in_background` on a Bash command or an Agent call, and do not end your reply while one is still running. The session may end with your reply, killing anything left running.
+
 ## Inputs
 
 Your prompt gives these as absolute paths and values.

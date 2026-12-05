@@ -61,8 +61,10 @@ export function buildEnv(parent: NodeJS.ProcessEnv, parts: EnvParts): Record<str
   for (const [k, v] of Object.entries(parent)) if (v !== undefined && ENV_ALLOW.test(k)) env[k] = v;
   if (parts.home) env.HOME = parts.home;
   if (parts.shimDir) env.PATH = parent.PATH ? `${parts.shimDir}:${parent.PATH}` : parts.shimDir;
-  // Auth: whichever of these is present (both, if both are; Claude Code's own precedence decides).
-  for (const k of AUTH_VARS) if (parent[k]) env[k] = parent[k]!;
+  // Auth: exactly one credential. Claude Code prefers ANTHROPIC_API_KEY when both are set, which would
+  // bill the API even though a subscription token was supplied, so the token wins and the key is dropped.
+  const auth = AUTH_VARS.find((k) => parent[k]);
+  if (auth) env[auth] = parent[auth]!;
   env.SURROGENT_MODE = 'backtest';
   env.SURROGENT_RUN_DIR = parts.runDir;
   // The snapshot has no remote (so the fix cannot be fetched); the skill reads the repo from here.
