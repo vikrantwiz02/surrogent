@@ -5,7 +5,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Command } from 'commander';
 import { loadConfig } from './config.js';
-import { loadProfiles, matchProfiles } from './profiles.js';
+import { loadPersonalIdentity, loadProfiles, matchProfiles, resolveIdentity } from './profiles.js';
 import { buildRules } from './rules.js';
 import { scoreRound, validateChecklist } from './checklist.js';
 import { decideNext, type NeedsOwnerMarker } from './stop.js';
@@ -73,9 +73,20 @@ function select(o: { repo?: string; folder?: string; use: string[]; config?: str
   return { config, matched };
 }
 
+// The commit identity for the selection (see resolveIdentity); a same-layer conflict exits 2.
+function identityOf(config: Config, matched: ReturnType<typeof matchProfiles>) {
+  return resolveIdentity(matched, loadPersonalIdentity(config.profileDirs));
+}
+
 selection(program.command('profiles')).action(o => {
-  const { matched } = select(o);
-  out(matched.map(p => ({ name: p.name, layer: p.layer, dir: p.dir })));
+  const { config, matched } = select(o);
+  const identity = identityOf(config, matched);
+  out({ profiles: matched.map(p => ({ name: p.name, layer: p.layer, dir: p.dir })), identity });
+});
+
+selection(program.command('identity')).action(o => {
+  const { config, matched } = select(o);
+  out(identityOf(config, matched));
 });
 
 selection(program.command('rules'))

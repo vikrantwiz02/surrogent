@@ -74,11 +74,54 @@ describe('surrogent-brain cli', () => {
     const e = withPath(setup());
     const r = await run(e, ['profiles', '--repo', 'example-org/example-repo']);
     expect(r.exitCode).toBe(0);
-    expect(JSON.parse(r.stdout)).toEqual([{ name: 'gsoc', layer: 'program', dir: join(e.pub, 'gsoc') }]);
+    expect(JSON.parse(r.stdout)).toEqual({
+      profiles: [{ name: 'gsoc', layer: 'program', dir: join(e.pub, 'gsoc') }],
+      identity: null,
+    });
     const n = await run(e, ['profiles', '--use', 'gsoc']);
-    expect(JSON.parse(n.stdout)).toHaveLength(1);
+    expect(JSON.parse(n.stdout).profiles).toHaveLength(1);
     const none = await run(e, ['profiles', '--repo', 'other/thing']);
-    expect(JSON.parse(none.stdout)).toEqual([]);
+    expect(JSON.parse(none.stdout)).toEqual({ profiles: [], identity: null });
+  });
+
+  it('profiles and identity print the resolved identity: org over program over _personal', async () => {
+    const e = withPath(setup());
+    write(join(e.pers, '_personal', 'match.yaml'), 'identity: { name: "Dev One", email: "dev@users.example.com" }\n');
+    write(join(e.pers, 'acme', 'match.yaml'), 'layer: org\nrepos: ["acme/*"]\nidentity: { name: "Dev One", email: "dev@acme.example.com" }\n');
+    write(join(e.pers, 'acme', 'rules.md'), 'ACME');
+    const acme = { name: 'Dev One', email: 'dev@acme.example.com' };
+    const oss = { name: 'Dev One', email: 'dev@users.example.com' };
+    const p = await run(e, ['profiles', '--repo', 'acme/x']);
+    expect(p.exitCode).toBe(0);
+    expect(JSON.parse(p.stdout).identity).toEqual(acme);
+    const i = await run(e, ['identity', '--repo', 'acme/x']);
+    expect(i.exitCode).toBe(0);
+    expect(JSON.parse(i.stdout)).toEqual(acme);
+    // gsoc sets none, so the _personal identity applies.
+    expect(JSON.parse((await run(e, ['identity', '--repo', 'example-org/x'])).stdout)).toEqual(oss);
+    expect(JSON.parse((await run(e, ['profiles', '--repo', 'other/x'])).stdout).identity).toEqual(oss);
+  });
+
+  it('identity prints null when no profile defines one', async () => {
+    const e = withPath(setup());
+    const r = await run(e, ['identity', '--repo', 'example-org/x']);
+    expect(r.exitCode).toBe(0);
+    expect(r.stdout.trim()).toBe('null');
+  });
+
+  it('profiles and identity exit 2 when two profiles at one layer disagree', async () => {
+    const e = withPath(setup());
+    for (const [n, mail] of [['alpha-org', 'a@example.com'], ['zeta-org', 'z@example.com']]) {
+      write(join(e.pers, n, 'match.yaml'), `layer: org\nrepos: ["shared/*"]\nidentity: { name: "Dev One", email: "${mail}" }\n`);
+      write(join(e.pers, n, 'rules.md'), 'R');
+    }
+    for (const cmd of ['profiles', 'identity']) {
+      const r = await run(e, [cmd, '--repo', 'shared/x']);
+      expect(r.exitCode).toBe(2);
+      expect(r.stdout).toBe('');
+      expect(r.stderr).toMatch(/identity.*alpha-org.*a@example\.com.*zeta-org.*z@example\.com/);
+      expect(r.stderr.trim().split('\n')).toHaveLength(1);
+    }
   });
 
   it('rules builds layers and reads _safety from the first dir only', async () => {

@@ -3,7 +3,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir, homedir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { loadProfiles, matchProfiles } from '../src/profiles.js';
+import { loadPersonalIdentity, loadProfiles, matchProfiles, resolveIdentity } from '../src/profiles.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const base = join(here, 'fixtures/profiles');
@@ -86,5 +86,119 @@ describe('loadProfiles', () => {
     expect(c).toBeGreaterThan(b);
     expect(merged.checklist.map(i => i.id)).toEqual(['gsoc-proposal', 'gsoc-extra']);
     expect(merged.checklist[0]).toMatchObject({ weight: 5, gate: true });
+  });
+});
+
+// root/<name>/<file> for each entry; returns root.
+function tmpTree(tree: Record<string, Record<string, string>>): string {
+  const root = mkdtempSync(join(tmpdir(), 'brain-id-'));
+  tmps.push(root);
+  for (const [name, files] of Object.entries(tree)) {
+    mkdirSync(join(root, name));
+    for (const [f, c] of Object.entries(files)) writeFileSync(join(root, name, f), c);
+  }
+  return root;
+}
+const prof = (match: string) => ({ 'match.yaml': match, 'rules.md': 'r' });
+const ACME = { name: 'Dev One', email: 'dev@acme.example.com' };
+const OSS = { name: 'Dev One', email: 'dev@users.example.com' };
+const PROG = { name: 'Dev One', email: 'dev-program@example.com' };
+const idYaml = (i: { name: string; email: string }) => `identity: { name: "${i.name}", email: "${i.email}" }\n`;
+
+describe('identity', () => {
+  it('a profile reads identity from match.yaml; without it there is none', () => {
+    const root = tmpTree({
+      acme: prof(`layer: org\nrepos: ["acme/*"]\n${idYaml(ACME)}`),
+      gsoc: prof('layer: program\nrepos: ["example-org/*"]\n'),
+    });
+    const ps = loadProfiles([root]);
+    expect(ps.find(p => p.name === 'acme')!.identity).toEqual(ACME);
+    expect(ps.find(p => p.name === 'gsoc')!.identity).toBeUndefined();
+  });
+
+  it('rejects an identity without an email, a bad email, or an unknown key (a typo must not drop it)', () => {
+    for (const bad of [
+      'layer: org\nidentity: { name: "Dev One" }\n',
+      'layer: org\nidentity: { name: "Dev One", email: "not an email" }\n',
+      'layer: org\nidentity: { name: "Dev\\nOne", email: "dev@example.com" }\n',
+      'layer: org\nidentiy: { name: "Dev One", email: "dev@example.com" }\n',
+    ]) {
+      const root = tmpProfile({ 'match.yaml': bad, 'rules.md': 'x' });
+      expect(() => loadProfiles([root]), bad).toThrow(join(root, 'p', 'match.yaml'));
+    }
+  });
+
+  it('most specific layer wins: org over program over _personal', () => {
+    const root = tmpTree({
+      acme: prof(`layer: org\nrepos: ["acme/*"]\n${idYaml(ACME)}`),
+      prog: prof(`layer: program\nrepos: ["acme/*", "example-org/*"]\n${idYaml(PROG)}`),
+      plain: prof('layer: program\nrepos: ["*/*"]\n'),
+    });
+    const ps = loadProfiles([root]);
+    expect(resolveIdentity(matchProfiles(ps, { repo: 'acme/x' }), OSS)).toEqual(ACME);
+    expect(resolveIdentity(matchProfiles(ps, { repo: 'example-org/x' }), OSS)).toEqual(PROG);
+    expect(resolveIdentity(matchProfiles(ps, { repo: 'other/x' }), OSS)).toEqual(OSS);
+  });
+
+  it('no identity anywhere resolves to null', () => {
+    const ps = loadProfiles([base]);
+    expect(resolveIdentity(matchProfiles(ps, { repo: 'example-org/example-repo' }), undefined)).toBeNull();
+    expect(resolveIdentity([], undefined)).toBeNull();
+  });
+
+  it('two profiles at the same layer with different identities is an error naming both', () => {
+    const root = tmpTree({
+      'alpha-org': prof(`layer: org\nrepos: ["shared/*"]\n${idYaml(ACME)}`),
+      'zeta-org': prof(`layer: org\nrepos: ["shared/*"]\n${idYaml(OSS)}`),
+    });
+    const m = matchProfiles(loadProfiles([root]), { repo: 'shared/x' });
+    expect(() => resolveIdentity(m, PROG)).toThrow(/org.*alpha-org.*dev@acme\.example\.com.*zeta-org.*dev@users\.example\.com/);
+  });
+
+  it('two profiles at the same layer with the same identity is not an error', () => {
+    const root = tmpTree({
+      'alpha-org': prof(`layer: org\nrepos: ["shared/*"]\n${idYaml(ACME)}`),
+      'zeta-org': prof(`layer: org\nrepos: ["shared/*"]\n${idYaml(ACME)}`),
+    });
+    expect(resolveIdentity(matchProfiles(loadProfiles([root]), { repo: 'shared/x' }), undefined)).toEqual(ACME);
+  });
+
+  it('a tie below the winning layer does not matter: the more specific layer decides', () => {
+    const root = tmpTree({
+      acme: prof(`layer: org\nrepos: ["shared/*"]\n${idYaml(ACME)}`),
+      p1: prof(`layer: program\nrepos: ["shared/*"]\n${idYaml(PROG)}`),
+      p2: prof(`layer: program\nrepos: ["shared/*"]\n${idYaml(OSS)}`),
+    });
+    expect(resolveIdentity(matchProfiles(loadProfiles([root]), { repo: 'shared/x' }), undefined)).toEqual(ACME);
+  });
+
+  it('overlay merge: an overlay identity replaces the public one; without one the public one stays', () => {
+    const pub = tmpTree({
+      acme: prof(`layer: org\nrepos: ["acme/*"]\n${idYaml(PROG)}`),
+      gsoc: prof(`layer: program\nrepos: []\n${idYaml(PROG)}`),
+    });
+    const over = tmpTree({
+      acme: prof(`layer: org\n${idYaml(ACME)}`),
+      gsoc: prof('layer: program\nrepos: ["example-org/*"]\n'),
+    });
+    const ps = loadProfiles([pub, over]);
+    expect(ps.find(p => p.name === 'acme')!.identity).toEqual(ACME);
+    expect(ps.find(p => p.name === 'gsoc')!.identity).toEqual(PROG);
+    // Same name merged from two folders is one profile, never a tie.
+    expect(resolveIdentity(matchProfiles(ps, { repo: 'acme/x' }), undefined)).toEqual(ACME);
+  });
+
+  it('_personal identity: read from _personal/match.yaml, the overlay over the public one', () => {
+    const pub = tmpTree({ _personal: { 'match.yaml': '# identity:\n#   name: You\n#   email: you@example.com\n' } });
+    const over = tmpTree({ _personal: { 'match.yaml': idYaml(OSS) } });
+    const none = tmpTree({});
+    expect(loadPersonalIdentity([pub])).toBeUndefined();
+    expect(loadPersonalIdentity([none])).toBeUndefined();
+    expect(loadPersonalIdentity([pub, over])).toEqual(OSS);
+    const later = tmpTree({ _personal: { 'match.yaml': idYaml(ACME) } });
+    expect(loadPersonalIdentity([over, later])).toEqual(ACME);
+    expect(loadPersonalIdentity([over, pub])).toEqual(OSS); // a commented-out template removes nothing
+    const bad = tmpTree({ _personal: { 'match.yaml': 'layer: org\n' } });
+    expect(() => loadPersonalIdentity([bad])).toThrow(join(bad, '_personal', 'match.yaml'));
   });
 });

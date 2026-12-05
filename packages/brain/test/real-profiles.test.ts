@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { loadProfiles } from '../src/profiles.js';
+import { loadPersonalIdentity, loadProfiles } from '../src/profiles.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const profilesDir = join(here, '../../../profiles');
@@ -25,6 +25,8 @@ describe('public profiles', () => {
     expect(p.match.repos).toEqual([]);
     expect(p.checklist.length).toBeGreaterThanOrEqual(1);
     expect(p.checklist.some(c => c.gate)).toBe(true);
+    // The owner's _personal profile sets the commit identity, never a public program.
+    expect(p.identity).toBeUndefined();
   });
 
   it.each(programs)('%s rules are all sourced and dated', name => {
@@ -37,6 +39,13 @@ describe('public profiles', () => {
   it('_safety holds S-1 to S-13', () => {
     const rules = readFileSync(join(profilesDir, '_safety/rules.md'), 'utf8');
     for (let i = 1; i <= 13; i++) expect(rules).toContain(`**S-${i}. `);
+  });
+
+  it('_personal/match.yaml documents identity, commented out, so it sets none', () => {
+    const text = readFileSync(join(profilesDir, '_personal/match.yaml'), 'utf8');
+    expect(text).toMatch(/^# identity:/m);
+    expect(text).not.toMatch(/^[^#\s]/m);
+    expect(loadPersonalIdentity([profilesDir])).toBeUndefined();
   });
 
   it('_personal is a template with no rules', () => {

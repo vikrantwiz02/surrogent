@@ -4,14 +4,23 @@ import picomatch from 'picomatch';
 import { parse } from 'yaml';
 import { z } from 'zod';
 import { expandHome } from './config.js';
-import type { ChecklistItem, MatchContext, Profile } from './types.js';
+import type { ChecklistItem, Identity, MatchContext, Profile } from './types.js';
 
 const layers = ['safety', 'universal', 'personal', 'program', 'org', 'project', 'task'] as const;
+// One line, no angle brackets: git writes it as "name <email>" into every commit.
+const identitySchema = z.object({
+  name: z.string().trim().min(1).regex(/^[^\n\r<>]+$/, 'one line, without < or >'),
+  email: z.string().trim().email(),
+}).strict();
+// Strict, so a misspelled key (such as "identiy") is an error instead of silently dropped.
 const matchSchema = z.object({
   layer: z.enum(['program', 'org']),
   repos: z.array(z.string()).default([]),
   folders: z.array(z.string()).default([]),
-});
+  identity: identitySchema.optional(),
+}).strict();
+// _personal/match.yaml holds only the owner's default identity; empty or all comments is none.
+const personalSchema = z.object({ identity: identitySchema.optional() }).strict();
 const itemSchema = z.object({
   id: z.string().min(1),
   text: z.string().min(1),
@@ -51,6 +60,7 @@ function loadOne(dir: string, name: string): Profile {
     match: { repos: match.repos, folders: match.folders },
     rules: readFileSync(rulesPath, 'utf8'),
     checklist,
+    ...(match.identity ? { identity: match.identity } : {}),
   };
 }
 
@@ -70,6 +80,8 @@ function merge(base: Profile, over: Profile): Profile {
     },
     rules: `${base.rules.trimEnd()}\n\n## Owner additions\n\n${over.rules.trimStart()}`,
     checklist,
+    // The overlay's identity replaces the public one; without one the public one stays.
+    ...(over.identity ?? base.identity ? { identity: over.identity ?? base.identity } : {}),
   };
 }
 
@@ -101,4 +113,39 @@ export function matchProfiles(profiles: Profile[], ctx: MatchContext): Profile[]
   });
   const rank = (p: Profile) => layers.indexOf(p.layer);
   return hit.sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name));
+}
+
+/** The owner's default identity from `<dir>/_personal/match.yaml`; a later dir (the overlay) wins. */
+export function loadPersonalIdentity(dirs: string[]): Identity | undefined {
+  let identity: Identity | undefined;
+  for (const root of dirs) {
+    const f = join(root, '_personal', 'match.yaml');
+    if (!existsSync(f)) continue;
+    const p = readYaml(f, personalSchema, {});
+    if (p.identity) identity = p.identity;
+  }
+  return identity;
+}
+
+const identityLayers = ['org', 'program'] as const; // most specific first; _personal comes last
+
+/**
+ * The commit identity for a task: among the matched profiles, the most specific layer that
+ * defines one wins (org, then program), else the _personal identity, else null (the repo's own
+ * git config applies). Two profiles at that layer with different identities is an error.
+ */
+export function resolveIdentity(matched: Profile[], personal: Identity | undefined): Identity | null {
+  for (const layer of identityLayers) {
+    const defs = matched.filter(p => p.layer === layer && p.identity)
+      .sort((a, b) => a.name.localeCompare(b.name));
+    if (defs.length === 0) continue;
+    const key = (i: Identity) => `${i.name} <${i.email}>`;
+    if (new Set(defs.map(p => key(p.identity!))).size > 1) {
+      const list = defs.map(p => `${p.name} (${key(p.identity!)})`).join(', ');
+      throw new Error(`conflicting identity at layer ${layer}: ${list}; give one of them the other's identity, ` +
+        'or remove one, so a single identity applies');
+    }
+    return defs[0]!.identity!;
+  }
+  return personal ?? null;
 }

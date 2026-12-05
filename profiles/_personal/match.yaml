@@ -1,0 +1,11 @@
+# Your default commit identity. Every commit a run makes uses it, unless a
+# matched org or program profile sets its own `identity` in its match.yaml
+# (the most specific layer wins: org, then program, then this file). With no
+# identity anywhere, commits use the repository's own git config.
+#
+# Set it in your overlay's profiles/_personal/match.yaml, not here: an email
+# address is personal, and this public file stays a template.
+#
+# identity:
+#   name: Your Name
+#   email: 12345+you@users.noreply.github.com

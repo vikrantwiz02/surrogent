@@ -1,6 +1,8 @@
 export type Layer = 'safety' | 'universal' | 'personal' | 'program' | 'org' | 'project' | 'task';
+/** The git author and committer for commits made under a profile. */
+export interface Identity { name: string; email: string }
 export interface Profile { name: string; layer: 'program' | 'org'; dir: string;
-  match: { repos: string[]; folders: string[] }; rules: string; checklist: ChecklistItem[] }
+  match: { repos: string[]; folders: string[] }; rules: string; checklist: ChecklistItem[]; identity?: Identity }
 export interface MatchContext { repo?: string /* "owner/name" */; folder?: string /* absolute */; named?: string[] }
 export interface ChecklistItem { id: string; text: string; weight: number /* 1–5 */; gate: boolean;
   layer: Layer; source: string; overrides?: string /* id or rule it wins over, with reason */ }
