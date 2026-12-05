@@ -26,18 +26,29 @@ Commands run through `skill/surrogent/scripts/run-checks.sh` (the checks sandbox
 `surrogent-backtest` (build first; bin is `dist/cli.js`):
 
 - `validate --tasks <dir>`: checks every task (tests fail on base, pass on fix).
-- `run --tasks <dir> [--out <dir>] [--limit n] [--model m] [--yes-cost]`: validates each task first, as `validate` does, and skips an invalid one before `claude` starts (no tokens spent; recorded as `<out>/<id>/invalid.json` and listed in the report). Then runs `claude -p` headless on a history-free snapshot, judges every round commit with the hidden tests, and prints the cost so far after each task. More than 10 tasks (after `--limit`) is refused unless `--yes-cost` is given. A run where `claude` exits non-zero, writes no final result event or ends with an error result is marked `failed` with its exit code and the end of its stderr; it keeps its cost but is left out of every rate and listed in the report.
+- `run --tasks <dir> [--out <dir>] [--limit n] [--model m] [--overlay <path>]`: validates each task first, as `validate` does, and skips an invalid one before `claude` starts (no tokens spent; recorded as `<out>/<id>/invalid.json` and listed in the report). Then runs `claude -p` headless on a history-free snapshot, judges every round commit with the hidden tests, and prints after each task what it would cost if billed through the API. `--limit n` runs only the first n tasks. A run where `claude` exits non-zero, writes no final result event or ends with an error result is marked `failed` with its exit code and the end of its stderr; it keeps its cost figure but is left out of every rate and listed in the report.
 - `report --out <dir>`: writes `report.json` and `report.md` from the judged runs. Contaminated runs (transcript shows the fix sha or the cache path) are excluded from every rate and listed.
 - `harvest --repo owner/name --limit n --out <dir>`: read-only `gh` calls; writes draft task files with an empty `test_command`.
 
 During a run the repo cache folder is mode 000 and restored afterwards.
 
-## API key
+## Signing in
 
-`run` authenticates `claude` only through `ANTHROPIC_API_KEY` in its own environment; a Claude subscription login is not used. Supply the key for that one command from the Keychain, so it is never exported in your login shell:
+`claude` runs in a clean HOME, so your `/login` does not reach it. `run` passes whichever of these is in its environment to `claude`, and stops with both options shown when neither is:
 
-```
-ANTHROPIC_API_KEY=$(security find-generic-password -s claude-code-api-key -w) surrogent-backtest run --tasks <dir>
-```
+- `CLAUDE_CODE_OAUTH_TOKEN`: a subscription token from `claude setup-token`. Supply it for that one command from the Keychain, so it is never exported in your login shell:
 
-While it runs, the key is in the environment of the backtest and of every `claude` it starts, where the replayed repositories' checks can read it on macOS. Use a separate key with a spending limit. The `claude` process itself is not sandboxed and the network is open; see the main README, "Security limits".
+  ```
+  CLAUDE_CODE_OAUTH_TOKEN=$(security find-generic-password -s claude-code-oauth-token -w) surrogent-backtest run --tasks <dir>
+  ```
+- `ANTHROPIC_API_KEY`: an API key, the same way:
+
+  ```
+  ANTHROPIC_API_KEY=$(security find-generic-password -s claude-code-api-key -w) surrogent-backtest run --tasks <dir>
+  ```
+
+If both are set, both are passed and Claude Code's own precedence decides. Do not use `--bare`: it cannot use a subscription login.
+
+While it runs, the token or key is in the environment of the backtest and of every `claude` it starts, where the replayed repositories' checks can read it on macOS. Use a separate one that you can revoke afterwards. The `claude` process itself is not sandboxed and the network is open; see the main README, "Security limits".
+
+The cost figures in the log and the report are what the runs' tokens would cost if billed through the API: information, not a limit.

@@ -13,7 +13,7 @@ export interface HomeOptions { overlay?: string; skipClaudeCheck?: boolean; inst
  * A throwaway HOME with Surrogent installed by the public install.sh, so a backtest run sees
  * the skill and the brain but none of the owner's plugins, hooks, MCP servers, settings or
  * memory. Removed by cleanup(), and on SIGINT, SIGTERM and SIGHUP (then the signal is raised again).
- * The API key is never written here: auth is the ANTHROPIC_API_KEY passed in the environment.
+ * No credential is ever written here: auth is CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY, passed in the environment.
  */
 export async function prepareHome(opts: HomeOptions = {}): Promise<HermeticHome> {
   const root = process.env.SURROGENT_HOME ?? resolve(here, '../../..');

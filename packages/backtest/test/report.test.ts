@@ -64,6 +64,8 @@ describe('buildReport', () => {
     expect(r.avgCost).toBe(1);
     expect(r.totalCost).toBe(6);
     expect(renderMarkdown(r)).toContain('wrecked');
+    expect(renderMarkdown(r)).toContain('- Average cost if billed through the API: $1.00');
+    expect(renderMarkdown(r)).toContain('- Total cost if billed through the API, all runs: $6.00');
     expect(renderMarkdown(r)).toContain('does not sandbox the network');
   });
 
