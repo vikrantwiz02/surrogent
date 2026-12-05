@@ -5,7 +5,8 @@ roles:
   planner: { model: opus, effort: high }
   worker: { model: opus, effort: xhigh }
   grader: { model: opus, effort: high }
-  reviewer2: { model: fable, effort: high }
+  # Any model id the Agent tool accepts works here, for each role.
+  reviewer2: { model: opus, effort: high }
   lessons: { model: sonnet, effort: medium }
 limits:
   maxRounds: 5

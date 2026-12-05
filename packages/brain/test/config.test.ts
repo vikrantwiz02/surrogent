@@ -16,7 +16,7 @@ function write(text: string): string {
 describe('loadConfig', () => {
   it('loads the shipped config and expands ~', () => {
     const c = loadConfig(real);
-    expect(c.roles.reviewer2).toEqual({ model: 'fable', effort: 'high' });
+    expect(c.roles.reviewer2).toEqual({ model: 'opus', effort: 'high' });
     expect(c.limits).toEqual({ maxRounds: 5, plateauRounds: 2 });
     expect(c.attribution).toBe('ask');
     expect(c.profileDirs).toEqual([join(homedir(), '.surrogent/public/profiles')]);
