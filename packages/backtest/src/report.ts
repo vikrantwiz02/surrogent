@@ -39,7 +39,7 @@ export interface Report {
   malformedFiles: Record<LayerName, number>; // round files that existed but were unreadable, per layer
   escape: EscapeReport;
   avgRounds: number;
-  avgCost: number;
+  avgCost: number; // cost figures: what the tokens would cost if billed through the API (information, not a limit)
   totalCost: number; // every run, including contaminated and broken ones
   contaminated: string[];
   broken: Array<{ id: string; reason: string }>;
@@ -160,8 +160,8 @@ export function renderMarkdown(r: Report): string {
       + ` (upper 95% bound ${pct(r.observedEscape.upper95)})`,
     `- Modelled escape (product of layer miss rates): ${pct(r.escape.escapeRate)}, upper 95% bound ${pct(r.escape.escapeUpper95)}`,
     `- Average rounds: ${r.avgRounds.toFixed(2)}`,
-    `- Average cost: $${r.avgCost.toFixed(2)}`,
-    `- Total cost, all runs: $${r.totalCost.toFixed(2)}`, '',
+    `- Average cost if billed through the API: $${r.avgCost.toFixed(2)}`,
+    `- Total cost if billed through the API, all runs: $${r.totalCost.toFixed(2)}`, '',
     '## Layers', '',
     'A layer is counted in a round that failed the hidden tests and where its file exists. "Caught" means it flagged a failure.', '',
     '| layer | defective rounds seen | caught | catch rate | miss rate | miss upper 95% | malformed files |',
@@ -176,7 +176,7 @@ export function renderMarkdown(r: Report): string {
     '## Invalid tasks (skipped before running, no cost)', '',
     r.invalid.length ? r.invalid.map((t) => `- ${t.id}: ${t.reason}`).join('\n') : 'None.', '',
     '## Method', '',
-    '- Each `run` uses one throwaway HOME prepared by the public install.sh, so the owner\'s plugins, hooks, MCP servers, settings and memory are not loaded. Auth is ANTHROPIC_API_KEY from the environment.',
+    '- Each `run` uses one throwaway HOME prepared by the public install.sh, so the owner\'s plugins, hooks, MCP servers, settings and memory are not loaded. Auth is CLAUDE_CODE_OAUTH_TOKEN (a subscription) or ANTHROPIC_API_KEY from the environment.',
     '- Outward paths are closed by environment and rules: no MCP servers, no gh (deny rule, a failing shim on PATH and placeholder tokens), no git credential helper or network git protocols, no inherited credentials.',
     '- Stage 0 does not sandbox the network or absolute-path reads of the claude process itself. Raw network access and files readable by the user remain reachable; this is a known limit.', '',
     '## How layers are read', '',

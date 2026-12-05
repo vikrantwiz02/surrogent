@@ -2,8 +2,10 @@
 # Usage: record-round.sh <run-dir> <round>
 # Appends rounds/<round>/round-score.json to history.json as {"round": n, ...score}
 # (replacing an earlier entry for the same round), runs `surrogent-brain next`,
-# saves the decision to rounds/<round>/next.json and to the history entry, and
-# prints it. Exit codes follow `next`: 0 finish, 1 continue or stop, 2 error.
+# saves the decision to rounds/<round>/next.json and to the history entry, saves the run's
+# step in state.json (run-state.sh: step round-<round>-graded, round, status running, and head,
+# the worktree's HEAD, when <run-dir>/worktree exists), and prints the decision.
+# Exit codes follow `next`: 0 finish, 1 continue or stop, 2 error.
 # Brain: $SURROGENT_BRAIN, else ~/.surrogent/bin/surrogent-brain.
 #
 # Needs-owner markers: run-checks.sh writes one (outside its sandbox) when checks changed
@@ -135,5 +137,10 @@ node -e '
   h[h.length - 1].decision = JSON.parse(fs.readFileSync(next, "utf8"));
   fs.writeFileSync(history, JSON.stringify(h, null, 2) + "\n");
 ' "$history" "$run/rounds/$n/next.json" || exit 2
+
+# The round is recorded: save the step, and the worktree commit a resume goes back to.
+head=
+if [ -d "$run/worktree" ]; then head=$("$here/safe-git.sh" -C "$run/worktree" rev-parse -q --verify HEAD 2>/dev/null) || head=; fi
+"$here/run-state.sh" set "$run" "step=round-$n-graded" "round=$n" status=running ${head:+"head=$head"} || exit 2
 cat "$run/rounds/$n/next.json"
 exit "$code"

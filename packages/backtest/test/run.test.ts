@@ -6,7 +6,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { BacktestTask } from '../src/dataset.js';
 import { guardCache } from '../src/cachemode.js';
 import { buildReport, renderMarkdown } from '../src/report.js';
-import { buildEnv, buildPrompt, buildSettings, claudeFailure, judgeRun, loadInvalidTasks, loadJudgedRuns, repoSlug, runBacktest, runTask,
+import { authError, buildEnv, buildPrompt, buildSettings, claudeFailure, judgeRun, loadInvalidTasks, loadJudgedRuns, repoSlug, runBacktest, runTask,
   taskSlug, type ClaudeRunner } from '../src/run.js';
 import { checksOk, scoreTen, writeRun } from './helpers.js';
 
@@ -239,26 +239,83 @@ describe('cache mode safety', () => {
   });
 });
 
-describe('cost guard', () => {
+describe('no cost guard', () => {
   const many = Array.from({ length: 11 }, (_, i) => ({ ...task, id: `t${i}` }));
-  const noRun = async () => { throw new Error('must not run'); };
+  const validate = async () => ({ valid: true });
+  const fake = async (t: BacktestTask) => ({ id: t.id, costUsd: 2, rounds: [], finished: false, contaminated: false });
+  const judge = async (_t: BacktestTask, r: { id: string; costUsd: number; rounds: string[]; finished: boolean; contaminated: boolean }) => ({ ...r, roundPass: [], layerFlags: {} as never });
+  const home = (n: { cleaned: number }) => (async () => ({ home: '/tmp/h', cleanup: () => { n.cleaned++; } })) as never;
 
-  it('refuses more than 10 tasks without --yes-cost', async () => {
-    const lines: string[] = [];
-    await expect(runBacktest(many, { cacheDir: 'c', outDir: 'o', log: (s) => lines.push(s) }, { runTask: noRun as never, judge: noRun as never, prepareHome: noRun as never }))
-      .rejects.toThrow(/--yes-cost/);
+  it('runs 11 tasks without any flag', async () => {
+    const lines: string[] = []; const n = { cleaned: 0 };
+    const out = await runBacktest(many, { cacheDir: 'c', outDir: mkdtempSync(join(tmp, 'g-')), log: (s) => lines.push(s) },
+      { runTask: fake as never, judge: judge as never, prepareHome: home(n), validate });
+    expect(out).toHaveLength(11);
+    expect(n.cleaned).toBe(1);
+    expect(lines.join('\n')).not.toMatch(/refus|--yes-cost|budget/i);
   });
 
-  it('applies --limit before the guard, and prints running cost', async () => {
-    const lines: string[] = []; let cleaned = 0;
-    const validate = async () => ({ valid: true });
-    const fake = async (t: BacktestTask) => ({ id: t.id, costUsd: 2, rounds: [], finished: false, contaminated: false });
-    const judge = async (_t: BacktestTask, r: { id: string; costUsd: number; rounds: string[]; finished: boolean; contaminated: boolean }) => ({ ...r, roundPass: [], layerFlags: {} as never });
-    const out = await runBacktest(many, { cacheDir: 'c', outDir: mkdtempSync(join(tmp, 'g-')), limit: 3, log: (s) => lines.push(s) }, { runTask: fake as never, judge: judge as never, prepareHome: (async () => ({ home: '/tmp/h', cleanup: () => { cleaned++; } })) as never, validate });
+  it('applies --limit, and prints the running cost labelled as API-billed cost', async () => {
+    const lines: string[] = []; const n = { cleaned: 0 };
+    const out = await runBacktest(many, { cacheDir: 'c', outDir: mkdtempSync(join(tmp, 'g-')), limit: 3, log: (s) => lines.push(s) },
+      { runTask: fake as never, judge: judge as never, prepareHome: home(n), validate });
     expect(out).toHaveLength(3);
-    expect(cleaned).toBe(1);
-    expect(lines.some((l) => /cost so far \$6\.00/.test(l))).toBe(true);
-    expect(lines.some((l) => /average cost.*\$2\.00/i.test(l))).toBe(true);
+    expect(n.cleaned).toBe(1);
+    expect(lines.some((l) => /cost if billed through the API \$2\.00; so far \$6\.00/.test(l))).toBe(true);
+    expect(lines.some((l) => /average cost per task if billed through the API: \$2\.00/.test(l))).toBe(true);
+  });
+});
+
+describe('auth: subscription token or API key', () => {
+  // Saves and restores the two auth variables around a test that changes them.
+  const withAuth = async (vars: { CLAUDE_CODE_OAUTH_TOKEN?: string; ANTHROPIC_API_KEY?: string }, fn: () => Promise<void>) => {
+    const keys = ['CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY'] as const;
+    const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+    try {
+      for (const k of keys) { if (vars[k] === undefined) delete process.env[k]; else process.env[k] = vars[k]; }
+      await fn();
+    } finally {
+      for (const k of keys) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; }
+    }
+  };
+
+  it('neither set: a clear error showing both options', () => {
+    const msg = authError({ PATH: '/bin' });
+    expect(msg).toBeDefined();
+    expect(msg).toContain('CLAUDE_CODE_OAUTH_TOKEN=$(security find-generic-password -s claude-code-oauth-token -w) surrogent-backtest run');
+    expect(msg).toContain('ANTHROPIC_API_KEY=$(security find-generic-password -s claude-code-api-key -w) surrogent-backtest run');
+    expect(msg).toContain('claude setup-token');
+  });
+
+  it('either one alone is enough; empty values are not', () => {
+    expect(authError({ CLAUDE_CODE_OAUTH_TOKEN: 'o' })).toBeUndefined();
+    expect(authError({ ANTHROPIC_API_KEY: 'k' })).toBeUndefined();
+    expect(authError({ CLAUDE_CODE_OAUTH_TOKEN: '', ANTHROPIC_API_KEY: '' })).toBeDefined();
+  });
+
+  it('OAuth token only: passed to the claude env, no API key', async () => {
+    await withAuth({ CLAUDE_CODE_OAUTH_TOKEN: 'oauth-fake' }, async () => {
+      const seen: { call?: Parameters<ClaudeRunner>[0] } = {};
+      await runTask(task, { cacheDir: join(tmp, 'cache'), outDir: join(tmp, 'out-oauth'), runner: stub('', seen) });
+      expect(seen.call!.env.CLAUDE_CODE_OAUTH_TOKEN).toBe('oauth-fake');
+      expect(seen.call!.env.ANTHROPIC_API_KEY).toBeUndefined();
+    });
+  });
+
+  it('API key only: passed to the claude env, no OAuth token', async () => {
+    await withAuth({ ANTHROPIC_API_KEY: 'key-fake' }, async () => {
+      const seen: { call?: Parameters<ClaudeRunner>[0] } = {};
+      await runTask(task, { cacheDir: join(tmp, 'cache'), outDir: join(tmp, 'out-key'), runner: stub('', seen) });
+      expect(seen.call!.env.ANTHROPIC_API_KEY).toBe('key-fake');
+      expect(seen.call!.env.CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined();
+    });
+  });
+
+  it('buildEnv passes the OAuth token like the API key, and no other credential', () => {
+    const env = buildEnv({ PATH: '/bin', CLAUDE_CODE_OAUTH_TOKEN: 'o', ANTHROPIC_AUTH_TOKEN: 'x' }, { runDir: '/r', ghConfigDir: '/g' });
+    expect(env.CLAUDE_CODE_OAUTH_TOKEN).toBe('o');
+    expect(env.ANTHROPIC_AUTH_TOKEN).toBeUndefined();
+    expect(env.ANTHROPIC_API_KEY).toBeUndefined();
   });
 });
 

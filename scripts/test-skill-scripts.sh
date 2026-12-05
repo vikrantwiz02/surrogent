@@ -3,7 +3,8 @@
 # single-quoted sh -c bodies are meant to expand in the child shell.
 # shellcheck disable=SC2015,SC2016
 # Tests the skill's helper scripts (skill/surrogent/scripts) against throwaway repos:
-#   run-checks.sh, verify-clean.sh and record-round.sh.
+#   run-checks.sh, verify-clean.sh and record-round.sh; then runs test-resume.sh
+#   (run-state.sh and surrogent-run).
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd -P)
@@ -1305,6 +1306,10 @@ score 1 4 false
 set +e; out=$("$scripts/record-round.sh" "$run" 1); code=$?; set -e
 [ "$code" -eq 1 ] && [ "$(decision)" = "continue/first-round" ] && [ "$(field "$(cat "$run/rounds/1/next.json")" j.action)" = continue ] \
   && ok "record-round: first round continues" || bad "record-round round 1 (exit $code): $out"
+st=$(cat "$run/state.json" 2>/dev/null || echo '{}')
+[ "$(field "$st" j.step)" = round-1-graded ] && [ "$(field "$st" j.round)" = 1 ] && [ "$(field "$st" j.status)" = running ] \
+  && [ "$(field "$st" 'j.head === undefined')" = true ] \
+  && ok "record-round: state.json says round-1-graded (round recorded), status running" || bad "record-round state: $st"
 
 set +e; "$scripts/record-round.sh" "$run" 1 >/dev/null; set -e
 [ "$(field "$(cat "$run/history.json")" j.length)" = 1 ] && ok "record-round: re-recording a round replaces it" \
@@ -1410,6 +1415,8 @@ rs=$(cat "$run/rounds/1/round-score.json")
 [ "$code" -eq 0 ] && [ "$(decision)" = "finish/ten" ] && [ "$(field "$rs" 'j.score === 10 && j.gatesPassed && j.failed.length === 0')" = true ] \
   && ok "record-round: once the commits are fixed, re-recording restores the round's own score" \
   || bad "record-round identity restore (exit $code): $out; $rs"
+[ "$(field "$(cat "$run/state.json")" j.head)" = "$good" ] && [ "$(field "$(cat "$run/state.json")" j.step)" = round-1-graded ] \
+  && ok "record-round: state.json keeps the recorded round's worktree commit as head" || bad "record-round head: $(cat "$run/state.json")"
 
 # Only commits the run made are checked: everything reachable from HEAD, minus what is
 # reachable from base.txt or from a SHA in upstream-shas.txt (the remote-tracking refs at the
@@ -1536,6 +1543,10 @@ set +e; out=$("$scripts/record-round.sh" "$run" 1); code=$?; set -e
 grep -qx "$(git -C "$upsrc" rev-parse HEAD)" "$run/upstream-shas.txt" && [ "$code" -eq 0 ] && [ "$(decision)" = "finish/ten" ] \
   && ok "safe-git.sh: after an IDE fetch outside it, a fetch of the same upstream still records it; the rebase passes" \
   || bad "IDE autofetch (exit $code): $out; $(cat "$run/upstream-shas.txt")"
+
+# --- saving and resuming a run: run-state.sh and surrogent-run have their own suite ---
+if bash "$here/test-resume.sh" > "$tmp/test-resume.log" 2>&1; then ok "test-resume.sh: $(tail -n 1 "$tmp/test-resume.log")"
+else bad "test-resume.sh: $(grep -E '^FAIL|passed,' "$tmp/test-resume.log")"; fi
 
 echo "$pass passed, $failn failed"
 [ "$failn" -eq 0 ]

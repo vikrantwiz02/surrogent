@@ -22,7 +22,7 @@ export type ClaudeRunner = (call: ClaudeCall) => Promise<{ stdout: string; exitC
 export interface RunOptions { cacheDir: string; outDir: string; model?: string; runner?: ClaudeRunner; claudeBin?: string; home?: string }
 
 export const defaultRunner: ClaudeRunner = async (call) => {
-  // No timeout and no buffer cap: spending is not limited by default.
+  // No timeout and no buffer cap: a run takes as long as it takes.
   const r = await execa(call.bin, call.args, { cwd: call.cwd, env: call.env, extendEnv: false, reject: false,
     maxBuffer: Number.POSITIVE_INFINITY, stdin: 'ignore' });
   // A signal or a missing binary leaves no exit code; report it as -1.
@@ -39,6 +39,21 @@ const ENV_ALLOW = /^(PATH|HOME|LANG|LC_[A-Z_]+|TERM|TMPDIR|USER|LOGNAME|SHELL|HT
 
 export const GH_PLACEHOLDER = 'disabled-by-surrogent-backtest';
 
+/** The two ways the hermetic claude can sign in: a subscription token from `claude setup-token`, or an API key. */
+export const AUTH_VARS = ['CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY'] as const;
+
+/** Why `run` cannot start without a credential, showing both options; undefined when one is set. */
+export function authError(env: NodeJS.ProcessEnv): string | undefined {
+  if (AUTH_VARS.some((k) => env[k])) return undefined;
+  return 'Neither CLAUDE_CODE_OAUTH_TOKEN nor ANTHROPIC_API_KEY is set. The backtest runs claude in a clean HOME, '
+    + 'so it signs in only through one of these, supplied for this one command from the Keychain:\n'
+    + '  subscription (a token from `claude setup-token`, stored as claude-code-oauth-token):\n'
+    + '    CLAUDE_CODE_OAUTH_TOKEN=$(security find-generic-password -s claude-code-oauth-token -w) surrogent-backtest run ...\n'
+    + '  API key (stored as claude-code-api-key):\n'
+    + '    ANTHROPIC_API_KEY=$(security find-generic-password -s claude-code-api-key -w) surrogent-backtest run ...\n'
+    + 'See the README, "Backtest".';
+}
+
 export interface EnvParts { runDir: string; ghConfigDir: string; home?: string; shimDir?: string; repo?: string }
 
 export function buildEnv(parent: NodeJS.ProcessEnv, parts: EnvParts): Record<string, string> {
@@ -46,7 +61,8 @@ export function buildEnv(parent: NodeJS.ProcessEnv, parts: EnvParts): Record<str
   for (const [k, v] of Object.entries(parent)) if (v !== undefined && ENV_ALLOW.test(k)) env[k] = v;
   if (parts.home) env.HOME = parts.home;
   if (parts.shimDir) env.PATH = parent.PATH ? `${parts.shimDir}:${parent.PATH}` : parts.shimDir;
-  if (parent.ANTHROPIC_API_KEY) env.ANTHROPIC_API_KEY = parent.ANTHROPIC_API_KEY;
+  // Auth: whichever of these is present (both, if both are; Claude Code's own precedence decides).
+  for (const k of AUTH_VARS) if (parent[k]) env[k] = parent[k]!;
   env.SURROGENT_MODE = 'backtest';
   env.SURROGENT_RUN_DIR = parts.runDir;
   // The snapshot has no remote (so the fix cannot be fetched); the skill reads the repo from here.
@@ -263,9 +279,7 @@ export async function judgeRun(task: BacktestTask, result: RunResult, opts: { ca
   return judged;
 }
 
-export const COST_GUARD_TASKS = 10;
-
-export interface BacktestOptions { cacheDir: string; outDir: string; model?: string; limit?: number; yesCost?: boolean; overlay?: string;
+export interface BacktestOptions { cacheDir: string; outDir: string; model?: string; limit?: number; overlay?: string;
   log?: (s: string) => void; runner?: ClaudeRunner }
 export interface BacktestDeps {
   runTask: (t: BacktestTask, o: RunOptions) => Promise<RunResult>;
@@ -276,18 +290,17 @@ export interface BacktestDeps {
 
 export interface InvalidTask { id: string; reason: string }
 
+/** Cost figures are information, not a limit: what the run's tokens would cost if billed through the API. */
+const API_COST = 'cost if billed through the API';
+
 /**
- * Runs and judges tasks one by one, printing the running cost. Refuses more than 10 tasks without yesCost.
+ * Runs and judges tasks one by one, printing the running cost (what the tokens would cost if billed through the API).
  * Each task is validated first (hidden tests fail on base, pass on fix); an invalid task is skipped
  * before claude starts, so it costs no tokens, and is recorded as <outDir>/<id>/invalid.json.
  */
 export async function runBacktest(tasks: BacktestTask[], opts: BacktestOptions, deps: BacktestDeps = { runTask, judge: judgeRun, prepareHome }): Promise<JudgedRun[]> {
   const log = opts.log ?? ((s: string) => console.log(s));
   const chosen = opts.limit !== undefined ? tasks.slice(0, opts.limit) : tasks;
-  if (chosen.length > COST_GUARD_TASKS && !opts.yesCost) {
-    throw new Error(`refusing to run ${chosen.length} tasks (more than ${COST_GUARD_TASKS}) without --yes-cost. `
-      + 'Spending is not capped. Run a few first with --limit 3 to see the average cost per task, then pass --yes-cost.');
-  }
   const out: JudgedRun[] = [];
   let total = 0;
   // One throwaway HOME for the whole invocation, removed at the end (and on signals).
@@ -298,22 +311,22 @@ export async function runBacktest(tasks: BacktestTask[], opts: BacktestOptions, 
         const v = await (deps.validate ?? validateTask)(task, opts.cacheDir);
         if (!v.valid) {
           writeInvalid(opts.outDir, { id: task.id, reason: v.reason ?? 'invalid' });
-          log(`[${i + 1}/${chosen.length}] ${task.id}: skipped, invalid task: ${v.reason ?? 'invalid'}; cost so far $${total.toFixed(2)}`);
+          log(`[${i + 1}/${chosen.length}] ${task.id}: skipped, invalid task: ${v.reason ?? 'invalid'}; ${API_COST} so far $${total.toFixed(2)}`);
           continue;
         }
         const r = await deps.runTask(task, { cacheDir: opts.cacheDir, outDir: opts.outDir, model: opts.model, home: hermetic.home, runner: opts.runner });
         total += r.costUsd; // counted before judging, so a judge failure never hides spend
         out.push(await deps.judge(task, r, { cacheDir: opts.cacheDir, outDir: opts.outDir }));
-        log(`[${i + 1}/${chosen.length}] ${task.id}: $${r.costUsd.toFixed(2)}${r.contaminated ? ' (contaminated)' : ''}${r.broken ? ' (broken)' : ''}`
-          + `${r.failed ? ` (failed: ${r.failReason})` : ''}; cost so far $${total.toFixed(2)}`);
+        log(`[${i + 1}/${chosen.length}] ${task.id}: ${API_COST} $${r.costUsd.toFixed(2)}; so far $${total.toFixed(2)}`
+          + `${r.contaminated ? ' (contaminated)' : ''}${r.broken ? ' (broken)' : ''}${r.failed ? ` (failed: ${r.failReason})` : ''}`);
       } catch (e) {
-        log(`[${i + 1}/${chosen.length}] ${task.id}: failed: ${(e as Error).message}; cost so far $${total.toFixed(2)}`);
+        log(`[${i + 1}/${chosen.length}] ${task.id}: failed: ${(e as Error).message}; ${API_COST} so far $${total.toFixed(2)}`);
       }
     }
   } finally {
     hermetic.cleanup();
   }
-  if (out.length > 0) log(`average cost per task: $${(total / out.length).toFixed(2)} over ${out.length} task(s)`);
+  if (out.length > 0) log(`average cost per task if billed through the API: $${(total / out.length).toFixed(2)} over ${out.length} task(s)`);
   return out;
 }
 

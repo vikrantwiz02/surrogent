@@ -128,25 +128,55 @@ run_install "$h"
 [ "$code" -eq 0 ] && ok "second install succeeds" || bad "second install (exit $code): $out"
 after=$(snapshot "$h")
 [ "$before" = "$after" ] && ok "second install changes nothing" || bad "second install changed: $(diff <(echo "$before") <(echo "$after") || true)"
-! grep -q "ANTHROPIC_API_KEY is set" <<< "$out" && ok "no API key notice without ANTHROPIC_API_KEY" || bad "unexpected notice: $out"
+! grep -q "credential variables" <<< "$out" && ok "no environment notice without credential variables" || bad "unexpected notice: $out"
+check "surrogent-run link" link_to "$h/.surrogent/bin/surrogent-run" "$public/skill/surrogent/scripts/surrogent-run"
+check "surrogent-run is executable through the link" test -x "$h/.surrogent/bin/surrogent-run"
+check "no login item by default" test ! -e "$h/Library/LaunchAgents/dev.surrogent.resume.plist"
 
-# The one-time notice when ANTHROPIC_API_KEY is in the environment (a fake value).
-fakekey=fake-install-test-value-3c1d9
-run_with_key() {
+# The environment notice: shown when credential-looking variables are exported (fake values),
+# naming the variables, never the values, and pointing to the README section.
+fake_a=fake-install-test-value-3c1d9; fake_g=fake-install-gh-value-77a2e; fake_o=fake-install-oauth-value-9b0c4
+run_with_creds() {
   set +e
-  out=$(env -i "${keep[@]}" HOME="$h" PATH="$toolpath" SURROGENT_SKIP_CLAUDE_CHECK=1 ANTHROPIC_API_KEY="$fakekey" \
-    bash "$installer" 2>&1)
+  out=$(env -i "${keep[@]}" HOME="$h" PATH="$toolpath" SURROGENT_SKIP_CLAUDE_CHECK=1 ANTHROPIC_API_KEY="$fake_a" \
+    GH_TOKEN="$fake_g" CLAUDE_CODE_OAUTH_TOKEN="$fake_o" AWS_REGION=eu-west-1 bash "$installer" 2>&1)
   code=$?
   set -e
 }
-run_with_key
-[ "$code" -eq 0 ] && grep -q "ANTHROPIC_API_KEY is set" <<< "$out" && grep -q "apiKeyHelper" <<< "$out" \
-  && grep -q "security find-generic-password" <<< "$out" && ok "API key notice explains Keychain and apiKeyHelper" \
-  || bad "API key notice (exit $code): $out"
-! grep -qF "$fakekey" <<< "$out" && ok "API key notice never prints the key" || bad "notice printed the key"
-run_with_key
-[ "$code" -eq 0 ] && ! grep -q "ANTHROPIC_API_KEY is set" <<< "$out" && ok "API key notice is shown only once" \
-  || bad "notice repeated (exit $code): $out"
+run_with_creds
+[ "$code" -eq 0 ] && grep -q "credential variables" <<< "$out" && grep -q "ANTHROPIC_API_KEY" <<< "$out" && grep -q "GH_TOKEN" <<< "$out" \
+  && grep -q "CLAUDE_CODE_OAUTH_TOKEN" <<< "$out" && grep -q 'Keep secrets out of the environment' <<< "$out" \
+  && ok "environment notice names every credential variable and points to the README section" || bad "environment notice (exit $code): $out"
+! grep -q "AWS_REGION" <<< "$out" && ok "environment notice leaves out non-secret names (AWS_REGION)" || bad "notice named AWS_REGION: $out"
+! grep -qF -e "$fake_a" -e "$fake_g" -e "$fake_o" <<< "$out" && ok "environment notice never prints a value" || bad "notice printed a value"
+run_with_creds
+[ "$code" -eq 0 ] && grep -q "credential variables" <<< "$out" && ok "environment notice is shown on every install while they are exported" \
+  || bad "notice on second install (exit $code): $out"
+
+# The optional login item: written under the (fake) home only with --login-item, removed with
+# --remove-login-item. The real ~/Library is never touched.
+real_plist="$real_home/Library/LaunchAgents/dev.surrogent.resume.plist"
+real_before=$( [ -e "$real_plist" ] && cksum < "$real_plist" || echo absent )
+plist="$h/Library/LaunchAgents/dev.surrogent.resume.plist"
+run_install "$h" --login-item
+[ "$code" -eq 0 ] && [ -f "$plist" ] && ok "--login-item installs and writes the plist under the home" || bad "--login-item (exit $code): $out"
+if [ -f "$plist" ]; then
+  pl=$(cat "$plist")
+  grep -q "<string>dev.surrogent.resume</string>" <<< "$pl" && grep -q "<string>$h/.surrogent/bin/surrogent-run</string>" <<< "$pl" \
+    && grep -q "<string>--resume-all</string>" <<< "$pl" && grep -q "<key>RunAtLoad</key>" <<< "$pl" \
+    && ok "the plist runs surrogent-run --resume-all at login" || bad "plist content: $pl"
+  if command -v plutil >/dev/null 2>&1; then
+    plutil -lint "$plist" >/dev/null 2>&1 && ok "the plist is valid (plutil -lint)" || bad "plutil -lint: $(plutil -lint "$plist" 2>&1)"
+  fi
+fi
+run_install "$h"
+[ "$code" -eq 0 ] && [ -f "$plist" ] && ok "a later plain install keeps the login item" || bad "plain install after login item (exit $code)"
+run_install "$h" --remove-login-item
+[ "$code" -eq 0 ] && [ ! -e "$plist" ] && ok "--remove-login-item removes it" || bad "--remove-login-item (exit $code): $out"
+run_install "$h" --remove-login-item
+[ "$code" -eq 0 ] && ok "--remove-login-item with none installed succeeds" || bad "--remove-login-item again (exit $code): $out"
+real_after=$( [ -e "$real_plist" ] && cksum < "$real_plist" || echo absent )
+[ "$real_before" = "$real_after" ] && ok "the real ~/Library/LaunchAgents is untouched" || bad "real plist changed"
 
 # --- 3. install with an overlay ---
 h=$(newhome)
