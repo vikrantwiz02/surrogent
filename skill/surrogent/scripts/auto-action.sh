@@ -47,9 +47,9 @@
 #     gh pr create --draft --repo=<base-repo> --head=<head> --base=<base-branch> --title=<title> --body-file=<body-file>
 #   after checking the title and body for mentions, references and links (below) and with
 #   `surrogent-brain check-text`.
-# Mentions, references, links: full email addresses are removed first; then an @ followed by
-#   [A-Za-z0-9-] at the start of the text or after a non-word character is a mention (GitHub's
-#   rule), owner/repo#N is a cross-repository reference, and github.com/<x> with <x> not the
+# Mentions, references, links: on the raw text, an @ followed by [A-Za-z0-9-] at the start of a
+#   line or after a non-word character is a mention (GitHub's rule; first.last@example.com
+#   passes, user-@x.com is refused), owner/repo#N is a cross-repository reference, and github.com/<x> with <x> not the
 #   login is a link to another owner. Any of them refuses.
 #
 # Every push and draft-pr, and every refusal, is appended to <run>/actions.md under
@@ -202,9 +202,10 @@ valid_branch() {
 # check_text <what> <text>: refuses mentions, cross-repository references, links to GitHub
 # repositories of other owners, and anything `check-text` finds (AI attribution, secrets).
 check_text() {
-  local what=$1 text=$2 stripped o
-  stripped=$(sed -E 's/[^[:space:]@]+@[^[:space:]@]+\.[A-Za-z]{2,}//g' <<< "$text")
-  grep -Eq '(^|[^A-Za-z0-9_])@[A-Za-z0-9-]' <<< "$stripped" && refuse "$what has an @mention"
+  local what=$1 text=$2 o
+  # GitHub's rule, on the raw text (nothing is removed first, so nothing can hide a mention):
+  # an email such as first.last@example.com passes because a word character precedes its @.
+  grep -Eq '(^|[^A-Za-z0-9_])@[A-Za-z0-9-]' <<< "$text" && refuse "$what has an @mention"
   grep -Eq '[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[0-9]+' <<< "$text" && refuse "$what references another repository (owner/repo#N)"
   while IFS= read -r o; do
     [ -z "$o" ] && continue
