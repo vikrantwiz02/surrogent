@@ -5,7 +5,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Command } from 'commander';
 import { loadConfig } from './config.js';
-import { loadPersonalIdentity, loadProfiles, matchProfiles, resolveIdentity } from './profiles.js';
+import { loadPersonalIdentity, loadProfiles, matchProfiles, resolveAutonomy, resolveIdentity } from './profiles.js';
 import { buildRules } from './rules.js';
 import { scoreRound, validateChecklist } from './checklist.js';
 import { decideNext, type NeedsOwnerMarker } from './stop.js';
@@ -87,6 +87,12 @@ selection(program.command('profiles')).action(o => {
 selection(program.command('identity')).action(o => {
   const { config, matched } = select(o);
   out(identityOf(config, matched));
+});
+
+// {"level", "source", "cap", "capSource"} for the selection (see resolveAutonomy).
+selection(program.command('autonomy')).action(o => {
+  const { config, matched } = select(o);
+  out(resolveAutonomy(matched, config.autonomy.default));
 });
 
 selection(program.command('rules'))

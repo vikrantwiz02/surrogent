@@ -3,11 +3,13 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { parse } from 'yaml';
 import { z } from 'zod';
-import type { Config } from './types.js';
+import { autonomyLevels, type Config } from './types.js';
 
 const role = z.object({ model: z.string().min(1), effort: z.string().min(1) });
 const schema = z.object({
   attribution: z.enum(['ask', 'none']),
+  // Optional, unlike the rest: a config written before autonomy levels existed keeps today's behaviour.
+  autonomy: z.object({ default: z.enum(autonomyLevels).default('ask') }).strict().default({ default: 'ask' }),
   profileDirs: z.array(z.string()),
   roles: z.object({ planner: role, worker: role, grader: role, reviewer2: role, lessons: role }),
   limits: z.object({

@@ -4,7 +4,7 @@ import picomatch from 'picomatch';
 import { parse } from 'yaml';
 import { z } from 'zod';
 import { expandHome } from './config.js';
-import type { ChecklistItem, Identity, MatchContext, Profile } from './types.js';
+import { autonomyLevels, type Autonomy, type AutonomyLevel, type ChecklistItem, type Identity, type MatchContext, type Profile } from './types.js';
 
 const layers = ['safety', 'universal', 'personal', 'program', 'org', 'project', 'task'] as const;
 // One line, no angle brackets: git writes it as "name <email>" into every commit.
@@ -18,6 +18,8 @@ const matchSchema = z.object({
   repos: z.array(z.string()).default([]),
   folders: z.array(z.string()).default([]),
   identity: identitySchema.optional(),
+  autonomy: z.enum(autonomyLevels).optional(),
+  autonomy_cap: z.enum(autonomyLevels).optional(),
 }).strict();
 // _personal/match.yaml holds only the owner's default identity; empty or all comments is none.
 const personalSchema = z.object({ identity: identitySchema.optional() }).strict();
@@ -61,6 +63,8 @@ function loadOne(dir: string, name: string): Profile {
     rules: readFileSync(rulesPath, 'utf8'),
     checklist,
     ...(match.identity ? { identity: match.identity } : {}),
+    ...(match.autonomy ? { autonomy: match.autonomy } : {}),
+    ...(match.autonomy_cap ? { autonomyCap: match.autonomy_cap } : {}),
   };
 }
 
@@ -82,6 +86,9 @@ function merge(base: Profile, over: Profile): Profile {
     checklist,
     // The overlay's identity replaces the public one; without one the public one stays.
     ...(over.identity ?? base.identity ? { identity: over.identity ?? base.identity } : {}),
+    // Autonomy and its cap likewise: the overlay's value replaces the public one.
+    ...(over.autonomy ?? base.autonomy ? { autonomy: over.autonomy ?? base.autonomy } : {}),
+    ...(over.autonomyCap ?? base.autonomyCap ? { autonomyCap: over.autonomyCap ?? base.autonomyCap } : {}),
   };
 }
 
@@ -148,4 +155,31 @@ export function resolveIdentity(matched: Profile[], personal: Identity | undefin
     return defs[0]!.identity!;
   }
   return personal ?? null;
+}
+
+const rankOf = (l: AutonomyLevel) => autonomyLevels.indexOf(l);
+
+/** The profile with the lowest value of `get` (ties: first by name), or undefined if none sets it. */
+function lowest(ps: Profile[], get: (p: Profile) => AutonomyLevel | undefined): Profile | undefined {
+  return ps.filter(p => get(p) !== undefined)
+    .sort((a, b) => rankOf(get(a)!) - rankOf(get(b)!) || a.name.localeCompare(b.name))[0];
+}
+
+/**
+ * The autonomy level for a task. Like identity, the most specific matched layer that sets
+ * `autonomy` wins (org, then program), else the config default; two profiles at that layer that
+ * disagree give the lower level. Then the lowest `autonomy_cap` among all matched profiles, of
+ * any layer, lowers the level if it is above the cap.
+ */
+export function resolveAutonomy(matched: Profile[], configDefault: AutonomyLevel): Autonomy {
+  let level = configDefault;
+  let source = 'config';
+  for (const layer of identityLayers) {
+    const p = lowest(matched.filter(m => m.layer === layer), m => m.autonomy);
+    if (p) { level = p.autonomy!; source = `profile:${p.name}`; break; }
+  }
+  const capper = lowest(matched, m => m.autonomyCap);
+  const cap = capper?.autonomyCap ?? null;
+  if (cap !== null && rankOf(cap) < rankOf(level)) level = cap;
+  return { level, source, cap, capSource: capper ? `profile:${capper.name}` : null };
 }

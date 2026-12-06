@@ -19,6 +19,7 @@ describe('loadConfig', () => {
     expect(c.roles.reviewer2).toEqual({ model: 'opus', effort: 'high' });
     expect(c.limits).toEqual({ maxRounds: 5, plateauRounds: 2 });
     expect(c.attribution).toBe('ask');
+    expect(c.autonomy).toEqual({ default: 'ask' });
     expect(c.profileDirs).toEqual([join(homedir(), '.surrogent/public/profiles')]);
   });
   it('config defaults are not used silently', () => {
@@ -29,5 +30,14 @@ describe('loadConfig', () => {
     const t = readFileSync(real, 'utf8');
     expect(() => loadConfig(write(t.replace('attribution: ask', 'attribution: maybe')))).toThrow(/attribution/);
     expect(() => loadConfig(write(t.replace('maxRounds: 5', 'maxRounds: 0')))).toThrow(/maxRounds/);
+  });
+  it('autonomy.default is ask when the config leaves it out, and must be a known level', () => {
+    const t = readFileSync(real, 'utf8');
+    const without = t.replace(/^autonomy:\n(?: {2}.*\n)+/m, '');
+    expect(without).not.toMatch(/^\s*autonomy/m);
+    expect(loadConfig(write(without)).autonomy).toEqual({ default: 'ask' });
+    expect(loadConfig(write(`${without}autonomy:\n  default: review\n`)).autonomy).toEqual({ default: 'review' });
+    expect(() => loadConfig(write(`${without}autonomy:\n  default: always\n`))).toThrow(/autonomy\.default/);
+    expect(() => loadConfig(write(`${without}autonomy:\n  defualt: review\n`))).toThrow(/autonomy/);
   });
 });
