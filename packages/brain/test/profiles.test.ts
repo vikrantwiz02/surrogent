@@ -275,7 +275,7 @@ describe('autonomy', () => {
     }
   });
 
-  it('overlay merge: an overlay value replaces the public one; without one the public one stays', () => {
+  it('overlay merge: an overlay level replaces the public one; without one the public one stays', () => {
     const pub = tmpTree({
       gsoc: prof('layer: program\nrepos: []\nautonomy_cap: review\n'),
       acme: prof('layer: org\nrepos: []\nautonomy: review\n'),
@@ -288,5 +288,18 @@ describe('autonomy', () => {
     expect(ps.find(p => p.name === 'gsoc')).toMatchObject({ autonomyCap: 'review' });
     expect(ps.find(p => p.name === 'gsoc')!.autonomy).toBeUndefined();
     expect(ps.find(p => p.name === 'acme')).toMatchObject({ autonomy: 'trusted', autonomyCap: 'trusted' });
+  });
+
+  it('overlay merge: a cap can only be lowered, never raised; the lowest across every folder applies', () => {
+    const pub = tmpTree({ gsoc: prof('layer: program\nrepos: []\nautonomy_cap: review\n') });
+    const raise = tmpTree({ gsoc: prof('layer: program\nrepos: ["example-org/*"]\nautonomy_cap: full\n') });
+    const lower = tmpTree({ gsoc: prof('layer: program\nautonomy_cap: ask\n') });
+    expect(loadProfiles([pub, raise]).find(p => p.name === 'gsoc')!.autonomyCap).toBe('review');
+    expect(loadProfiles([raise, pub]).find(p => p.name === 'gsoc')!.autonomyCap).toBe('review');
+    expect(loadProfiles([pub, lower]).find(p => p.name === 'gsoc')!.autonomyCap).toBe('ask');
+    expect(loadProfiles([lower, raise, pub]).find(p => p.name === 'gsoc')!.autonomyCap).toBe('ask');
+    const ps = loadProfiles([pub, raise]);
+    expect(resolveAutonomy(matchProfiles(ps, { repo: 'example-org/x' }), 'full'))
+      .toEqual({ level: 'review', source: 'config', cap: 'review', capSource: 'profile:gsoc' });
   });
 });

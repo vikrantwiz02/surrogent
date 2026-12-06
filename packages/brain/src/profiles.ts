@@ -68,6 +68,13 @@ function loadOne(dir: string, name: string): Profile {
   };
 }
 
+const rankOf = (l: AutonomyLevel) => autonomyLevels.indexOf(l);
+/** The lower of two optional levels; undefined only when both are. */
+function lowerLevel(a: AutonomyLevel | undefined, b: AutonomyLevel | undefined): AutonomyLevel | undefined {
+  if (a === undefined || b === undefined) return a ?? b;
+  return rankOf(a) <= rankOf(b) ? a : b;
+}
+
 function merge(base: Profile, over: Profile): Profile {
   const checklist = [...base.checklist];
   for (const item of over.checklist) {
@@ -86,9 +93,10 @@ function merge(base: Profile, over: Profile): Profile {
     checklist,
     // The overlay's identity replaces the public one; without one the public one stays.
     ...(over.identity ?? base.identity ? { identity: over.identity ?? base.identity } : {}),
-    // Autonomy and its cap likewise: the overlay's value replaces the public one.
+    // The overlay's autonomy replaces the public one too. A cap can only be lowered: the lower
+    // of the two applies, so an overlay can never lift a program's cap.
     ...(over.autonomy ?? base.autonomy ? { autonomy: over.autonomy ?? base.autonomy } : {}),
-    ...(over.autonomyCap ?? base.autonomyCap ? { autonomyCap: over.autonomyCap ?? base.autonomyCap } : {}),
+    ...(over.autonomyCap ?? base.autonomyCap ? { autonomyCap: lowerLevel(base.autonomyCap, over.autonomyCap) } : {}),
   };
 }
 
@@ -156,8 +164,6 @@ export function resolveIdentity(matched: Profile[], personal: Identity | undefin
   }
   return personal ?? null;
 }
-
-const rankOf = (l: AutonomyLevel) => autonomyLevels.indexOf(l);
 
 /** The profile with the lowest value of `get` (ties: first by name), or undefined if none sets it. */
 function lowest(ps: Profile[], get: (p: Profile) => AutonomyLevel | undefined): Profile | undefined {
