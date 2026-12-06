@@ -70,11 +70,14 @@
 #      - the work tree: <dir> and its git toplevel, but never the git dir, the common
 #        dir or the worktree's .git gitfile;
 #      - temp: $TMPDIR, the temp HOME, /tmp (/private/tmp) and, on macOS, this user's
-#        temp folder (getconf DARWIN_USER_TEMP_DIR, …/T; not its siblings C/ and X/);
+#        temp folder (getconf DARWIN_USER_TEMP_DIR, …/T; not its siblings C/ and X/).
+#        Checks get TMPDIR set to a folder of their own (run-checks-tmp.*) that is
+#        removed when they end, with a mktemp on macOS that honours it;
 #      - /dev/null, /dev/zero, /dev/tty, /dev/ttys*, /dev/fd/*, /dev/ptmx,
 #        /dev/random, /dev/urandom and /dev/dtracehelper;
 #      - the repository's folder in the checks' own cache ($SURROGENT_CHECK_CACHE,
-#        default ~/.surrogent/check-cache, then a hash of the repository's path). Only
+#        default ~/.surrogent/check-cache, then a hash of the repository; unused for
+#        14 days, it is removed). Only
 #        checks, inside this sandbox, ever run what is in it, so poisoning it can only
 #        affect later checks of the same repository. Checked before use (see below).
 #    Never readable or writable: this script's private folder (the log and the JSON
@@ -254,6 +257,32 @@ ptmp=${TMPDIR:-/tmp}; [ -d "$ptmp" ] || ptmp=/tmp
 priv=$(mktemp -d "${ptmp%/}/run-checks-priv.XXXXXX") || { echo "run-checks.sh: cannot make a private temp folder" >&2; exit 2; }
 priv=$(cd "$priv" && pwd -P) && chmod 700 "$priv"
 log="$priv/log"; : > "$log"
+# The checks' own TMPDIR: private to this run and removed when it ends, so throwaway
+# installs a check makes there (a venv from mktemp -d, say) never pile up in the temp
+# folder. It is separate from $priv, which checks may not touch.
+ctmp=$(mktemp -d "${ptmp%/}/run-checks-tmp.XXXXXX") || { echo "run-checks.sh: cannot make a temp folder for the checks" >&2; rm -rf "$priv"; exit 2; }
+ctmp=$(cd "$ctmp" && pwd -P) && chmod 700 "$ctmp"
+# macOS's mktemp ignores TMPDIR (it uses the user temp folder), so checks get one that
+# honours it, first on their PATH; with a template of its own, the real one runs unchanged.
+if [ "$(uname -s)" = Darwin ] && mkdir "$ctmp/.bin" 2>/dev/null; then
+  cat > "$ctmp/.bin/mktemp" <<'MKTEMP'
+#!/bin/sh
+for a in "$@"; do case "$a" in *XXX*) exec /usr/bin/mktemp "$@" ;; esac; done
+flags=""; prefix=tmp
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -d|-q|-u) flags="$flags $1" ;;
+    -dq|-qd) flags="$flags -d -q" ;;
+    -t) [ $# -ge 2 ] || exec /usr/bin/mktemp "$@"; prefix=$2; shift ;;
+    *) exec /usr/bin/mktemp "$@" ;;
+  esac
+  shift
+done
+# shellcheck disable=SC2086
+exec /usr/bin/mktemp $flags "${TMPDIR:-/tmp}/$prefix.XXXXXXXXXX"
+MKTEMP
+  chmod 755 "$ctmp/.bin/mktemp" && checks_path="$ctmp/.bin${checks_path:+:$checks_path}"
+fi
 fakehome=""
 # The command runs in its own process group (see the end of this script). killgroup
 # stops that whole group, background processes a check left behind included: TERM,
@@ -274,7 +303,9 @@ killgroup() {
   kill -KILL -- "-$g" 2>/dev/null
   return 0
 }
-cleanup_files() { rm -rf "$priv"; if [ -n "$fakehome" ]; then rm -rf "$fakehome"; fi; }
+# rmtree <folder>: removes it, read-only files and folders included (Go's module cache is read-only).
+rmtree() { [ -n "$1" ] && [ -e "$1" ] || return 0; chmod -R u+w "$1" 2>/dev/null; rm -rf "$1"; }
+cleanup_files() { rm -rf "$priv"; rmtree "$ctmp"; if [ -n "$fakehome" ]; then rmtree "$fakehome"; fi; }
 trap 'killgroup; cleanup_files' EXIT
 trap 'exit 130' INT TERM
 
@@ -755,9 +786,11 @@ done
 
 # --- the checks' own cache ---
 # Persistent across runs, one folder per repository: <root>/<key>, where <root> is
-# $SURROGENT_CHECK_CACHE (default ~/.surrogent/check-cache) and <key> is a hash of the
-# repository's real top-level path (of $SURROGENT_MARKER_REPO when set, as for the
-# marker, so verify-clean's throwaway clones share their repository's cache). Every tool
+# $SURROGENT_CHECK_CACHE (default ~/.surrogent/check-cache) and <key> is a hash of
+# "repo:$SURROGENT_REPO" when that is set (backtest snapshots), else of the repository's
+# shared git folder (git rev-parse --git-common-dir, of $SURROGENT_MARKER_REPO when set),
+# so every linked work tree, each run's new one included, and verify-clean's throwaway
+# clones share their repository's cache. Every tool
 # cache points at a subfolder of it (see the environment below), in both modes. Only
 # checks, inside this sandbox, ever run what is in it, so poisoning it can only affect
 # later checks of the same repository. The real home's shared caches (~/.cache, ~/.npm,
@@ -799,13 +832,38 @@ if [ -n "$cache_root" ] && [ -z "$cache_err" ]; then
 fi
 if [ -n "$cache_root" ] && [ -z "$cache_err" ]; then
   cache_root=$(cd "$cache_root" && pwd -P)
-  key_src=${SURROGENT_MARKER_REPO:-${git_top:-$work}}
-  [ -d "$key_src" ] && key_src=$(cd "$key_src" && pwd -P)
+  key_dir=${SURROGENT_MARKER_REPO:-${git_top:-$work}}
+  [ -d "$key_dir" ] && key_dir=$(cd "$key_dir" && pwd -P)
+  if [ -n "${SURROGENT_REPO:-}" ]; then
+    key_src="repo:$SURROGENT_REPO"
+  else
+    # The shared git folder, which every linked work tree of a repository has in common,
+    # so each run's new work tree reuses its repository's cache.
+    key_src=$(cd "$key_dir" 2>/dev/null && c=$(gread rev-parse --git-common-dir 2>/dev/null) && cd "$c" 2>/dev/null && pwd -P) || key_src=""
+    [ -n "$key_src" ] || key_src=$key_dir
+  fi
   key=$(printf '%s' "$key_src" | { shasum -a 256 2>/dev/null || sha256sum 2>/dev/null || cksum; } | cut -c1-16 | tr -dc 'a-f0-9')
   [ -n "$key" ] || key=$(printf '%s' "$key_src" | cksum | tr -dc '0-9')
   check_cache="$cache_root/$key"
   if [ ! -e "$check_cache" ] && [ ! -L "$check_cache" ]; then (umask 077 && mkdir "$check_cache") 2>/dev/null; fi
   why=$(cache_bad "$check_cache"); [ -n "$why" ] && cache_err="$check_cache $why"
+fi
+# Repository caches unused for 14 days are removed, at most once a day. Only folders named
+# like a key, real folders owned by this user, are considered; the current one never.
+if [ -n "$check_cache" ] && [ -z "$cache_err" ]; then
+  touch "$check_cache/.last-used" 2>/dev/null
+  stamp="$cache_root/.pruned"
+  if [ ! -e "$stamp" ] || [ -n "$(find "$stamp" -maxdepth 0 -mtime +0 2>/dev/null)" ]; then
+    : > "$stamp" 2>/dev/null
+    for d in "$cache_root"/*; do
+      n=${d##*/}
+      [[ "$n" =~ ^[0-9a-f]{16}$ ]] || continue
+      [ "$d" = "$check_cache" ] && continue
+      [ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ] || continue
+      ref="$d/.last-used"; [ -e "$ref" ] || ref=$d
+      [ -n "$(find "$ref" -maxdepth 0 -mtime +14 2>/dev/null)" ] && rmtree "$d"
+    done
+  fi
 fi
 if [ -n "$cache_err" ]; then
   msg="run-checks.sh: refused: the checks' cache $cache_err. Fix or remove it, or point SURROGENT_CHECK_CACHE at a private folder (mode 700) of its own."
@@ -1117,6 +1175,7 @@ fi
 # warns that it does not know that one; harmless). CARGO_HOME
 # moves too (its registry and git checkouts are code); PATH is unchanged, so cargo and
 # rustup still resolve, and RUSTUP_HOME stays the real (read-only) one.
+envargs+=("TMPDIR=$ctmp")
 if [ -n "$check_cache" ]; then
   envargs+=("XDG_CACHE_HOME=$check_cache/xdg" "npm_config_cache=$check_cache/npm"
     "pnpm_config_store_dir=$check_cache/pnpm-store" "npm_config_store_dir=$check_cache/pnpm-store"

@@ -1134,6 +1134,40 @@ SH
   [ "$p1" -eq 1 ] && [ "$x1" != "$x2" ] && [ "$x1" = "$x3" ] \
     && ok "check cache: each repository gets its own folder under the cache root, the same one every run" || bad "check cache per repo: $x1 | $x2 | $x3"
 
+  # --- T4: work trees of one repository share its cache ---
+  git -C "$repo" worktree add -q "$tmp/t4wt" -b t4wt "$basebr" 2>/dev/null
+  set +e
+  x4=$(field "$(env -u SURROGENT_CHECK_CACHE HOME="$t1h" SURROGENT_REAL_HOME="$t1h" "$scripts/run-checks.sh" "$tmp/t4wt" sh -c 'echo "$XDG_CACHE_HOME"' 2>/dev/null)" j.logTail)
+  set -e
+  [ -n "$x4" ] && [ "$x4" = "$x1" ] && ok "check cache: a linked work tree uses its repository's cache, so every run of a repository reuses it" \
+    || bad "check cache work tree: $x4 vs $x1"
+  git -C "$repo" worktree remove --force "$tmp/t4wt" 2>/dev/null
+
+  # --- T5: SURROGENT_REPO names the cache (backtest snapshots have no shared git folder) ---
+  set +e
+  x5a=$(field "$(env -u SURROGENT_CHECK_CACHE SURROGENT_REPO=o/n HOME="$t1h" SURROGENT_REAL_HOME="$t1h" "$scripts/run-checks.sh" "$repo" sh -c 'echo "$XDG_CACHE_HOME"' 2>/dev/null)" j.logTail)
+  x5b=$(field "$(env -u SURROGENT_CHECK_CACHE SURROGENT_REPO=o/n HOME="$t1h" SURROGENT_REAL_HOME="$t1h" "$scripts/run-checks.sh" "$tmp/hookrepo" sh -c 'echo "$XDG_CACHE_HOME"' 2>/dev/null)" j.logTail)
+  x5c=$(field "$(env -u SURROGENT_CHECK_CACHE SURROGENT_REPO=o/other HOME="$t1h" SURROGENT_REAL_HOME="$t1h" "$scripts/run-checks.sh" "$repo" sh -c 'echo "$XDG_CACHE_HOME"' 2>/dev/null)" j.logTail)
+  set -e
+  [ -n "$x5a" ] && [ "$x5a" = "$x5b" ] && [ "$x5a" != "$x5c" ] && [ "$x5a" != "$x1" ] \
+    && ok "check cache: SURROGENT_REPO keys the cache, so snapshots of one repository share it" || bad "check cache SURROGENT_REPO: $x5a | $x5b | $x5c"
+
+  # --- T6: caches unused for 14 days are pruned, at most once a day ---
+  croot="$t1h/.surrogent/check-cache"
+  old="$croot/0123456789abcdef"; fresh="$croot/fedcba9876543210"; other="$croot/keep-me"
+  mkdir -p "$old/go-mod/x" "$fresh" "$other"; chmod 700 "$old" "$fresh"
+  echo f > "$old/go-mod/x/ro.txt"; chmod 444 "$old/go-mod/x/ro.txt"; chmod 555 "$old/go-mod/x"
+  touch -t 202001010000 "$old/.last-used" "$other"; touch "$fresh/.last-used"
+  rm -f "$croot/.pruned"
+  set +e; env -u SURROGENT_CHECK_CACHE HOME="$t1h" SURROGENT_REAL_HOME="$t1h" "$scripts/run-checks.sh" "$repo" true >/dev/null 2>&1; set -e
+  [ ! -e "$old" ] && [ -d "$fresh" ] && [ -d "$other" ] && [ -e "$croot/.pruned" ] \
+    && ok "check cache: a repository cache unused for 14 days is removed (read-only files too); fresh ones and other names stay" \
+    || bad "check cache prune: old=$([ -e "$old" ] && echo kept) fresh=$([ -d "$fresh" ] && echo kept) other=$([ -d "$other" ] && echo kept)"
+  mkdir -p "$old"; chmod 700 "$old"; touch -t 202001010000 "$old/.last-used"
+  set +e; env -u SURROGENT_CHECK_CACHE HOME="$t1h" SURROGENT_REAL_HOME="$t1h" "$scripts/run-checks.sh" "$repo" true >/dev/null 2>&1; set -e
+  [ -d "$old" ] && ok "check cache: pruning runs at most once a day" || bad "check cache prune ran twice in a day"
+  rm -rf "$old" "$other"
+
   # --- T2: every .git in the work tree is fingerprinted (move out, edit, move back) ---
   t2="$tmp/t2"; newrepo "$t2"; newrepo "$t2/vendor/x"
   set +e; o=$("$scripts/run-checks.sh" "$t2" sh -c '
@@ -1204,8 +1238,8 @@ fi
 
 # --- W1: run-checks.sh itself never removes, copies or makes anything in the work tree ---
 bad_ops=$(grep -nE '(^|[^[:alnum:]_-])(rm|cp|mv|mkdir|ln)[[:space:]]' "$scripts/run-checks.sh" | grep -vE '^[0-9]+:[[:space:]]*#' \
-  | grep -vE 'rm -rf "\$priv"|rm -rf "\$fakehome"|rm -f "\$log"|mkdir -p "\$md"|mkdir -p "\$cache_root"|mkdir "\$check_cache"|mktemp' || true)
-[ -z "$bad_ops" ] && ok "run-checks.sh: no rm, cp, mv, mkdir or ln outside its private folder, temp HOME, log, marker folder and cache" \
+  | grep -vE 'rm -rf "\$priv"|rm -rf "\$fakehome"|rm -f "\$log"|mkdir -p "\$md"|mkdir -p "\$cache_root"|mkdir "\$check_cache"|mkdir "\$ctmp/.bin"|rmtree\(\) \{ .*rm -rf "\$1"|mktemp' || true)
+[ -z "$bad_ops" ] && ok "run-checks.sh: no rm, cp, mv, mkdir or ln outside its private folder, the checks' temp folder, temp HOME, log, marker folder and cache" \
   || bad "run-checks.sh file operations: $bad_ops"
 
 # --- W2: run-checks.sh's own commands never come from a bin folder checks can write ---
@@ -1543,6 +1577,16 @@ set +e; out=$("$scripts/record-round.sh" "$run" 1); code=$?; set -e
 grep -qx "$(git -C "$upsrc" rev-parse HEAD)" "$run/upstream-shas.txt" && [ "$code" -eq 0 ] && [ "$(decision)" = "finish/ten" ] \
   && ok "safe-git.sh: after an IDE fetch outside it, a fetch of the same upstream still records it; the rebase passes" \
   || bad "IDE autofetch (exit $code): $out; $(cat "$run/upstream-shas.txt")"
+
+# --- checks get a private TMPDIR that is removed when they end ---
+set +e
+o=$("$scripts/run-checks.sh" "$repo" sh -c 'echo "tmp=$TMPDIR"; d=$(mktemp -d); echo "mk=$d"; mkdir -p "$TMPDIR/venv/bin"; echo x > "$TMPDIR/venv/bin/python"; chmod 444 "$TMPDIR/venv/bin/python"' 2>/dev/null)
+set -e
+t=$(field "$o" j.logTail); ct=$(sed -n 's/^tmp=//p' <<< "$t"); mk=$(sed -n 's/^mk=//p' <<< "$t")
+case "$mk" in "$ct"/*) inmk=1 ;; *) inmk=0 ;; esac
+[ -n "$ct" ] && [ "$ct" != "$TMPDIR" ] && [ "$inmk" -eq 1 ] && [ ! -e "$ct" ] \
+  && ok "run-checks.sh: checks get a private TMPDIR (mktemp lands inside it) that is removed when they end, read-only files too" \
+  || bad "private TMPDIR: tmp=$ct mk=$mk exists=$([ -e "$ct" ] && echo yes)"
 
 # --- saving and resuming a run: run-state.sh and surrogent-run have their own suite ---
 if bash "$here/test-resume.sh" > "$tmp/test-resume.log" 2>&1; then ok "test-resume.sh: $(tail -n 1 "$tmp/test-resume.log")"

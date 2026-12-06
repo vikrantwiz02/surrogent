@@ -23,7 +23,7 @@ repo=$(cd "$1" && pwd -P); branch=$2; shift 2
 export SURROGENT_MARKER_REPO="${SURROGENT_MARKER_REPO:-$repo}"
 
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+trap 'chmod -R u+w "$tmp" 2>/dev/null; rm -rf "$tmp"' EXIT
 trap 'exit 130' INT TERM
 
 if ! clone=$("$here/run-checks.sh" "$tmp" "$here/safe-git.sh" clone --quiet --branch "$branch" --single-branch "$repo" clone); then
