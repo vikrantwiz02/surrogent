@@ -1,8 +1,14 @@
 #!/usr/bin/env bash
 # Usage:
 #   auto-action.sh save-sel <run> <SEL...>
-#   auto-action.sh push <run> [SEL...] -- <worktree> <github-url> <remote-branch>
-#   auto-action.sh draft-pr <run> [SEL...] -- <base-repo> <head> <base-branch> <title> <body-file>
+#   auto-action.sh push <run> [SEL...] -- <worktree> <github-url> <branch-file>
+#   auto-action.sh draft-pr <run> [SEL...] -- <base-repo> <head> <base-branch> <title-file> <body-file>
+#
+# No proposal text is ever passed on the command line: the remote branch and the PR title and body
+# are read from files in <run>/proposals/ (written with the Write tool), so nothing in them can be
+# expanded by a shell. A proposal file must be given as an absolute path inside <run>/proposals/,
+# with no symlink at any level, and be a regular file of limited size (branch and title 1 KB,
+# body 64 KB). The other arguments are plain names checked against strict patterns.
 #
 # The only way SKILL.md step 8 runs an outward action without the owner's yes. It accepts one
 # exact shape per action and refuses everything else; a refused action goes to the owner's card.
@@ -24,6 +30,9 @@
 # push needs review or above, draft-pr needs trusted. Backtest (SURROGENT_MODE=backtest) and
 # unattended (SURROGENT_UNATTENDED=1) runs are always refused.
 #
+# gh. Every gh call runs with GH_HOST=github.com and without GH_ENTERPRISE_TOKEN and
+# GITHUB_ENTERPRISE_TOKEN, so ownership is checked on the host the push goes to.
+#
 # Ownership. A repository <owner>/<repo> is the owner's only when `gh repo view <owner>/<repo>
 # --json owner,nameWithOwner` gives owner.login equal to `gh api user -q .login` and
 # nameWithOwner equal to <owner>/<repo> (both case-insensitive), so a renamed or moved
@@ -32,7 +41,10 @@
 # push: <worktree> must be <run>/worktree. Pushes exactly the branch in <run>/branch.txt as
 #   refs/heads/<branch>:refs/heads/<remote-branch> to the URL itself (never a remote name, so a
 #   remote's pushurl cannot redirect it; a matching url.*.insteadOf or pushInsteadOf is refused),
-#   through safe-git.sh, with push.followTags off and no push options. The URL must be
+#   through safe-git.sh, with push.followTags off, no push options and GIT_TERMINAL_PROMPT=0; a
+#   push that fails on authentication is a refusal (exit 3), any other failure exits 1. The
+#   remote branch comes from <branch-file> (one line) and must not exist on the target yet
+#   (git ls-remote), so an existing branch such as gh-pages is never moved. The URL must be
 #   https://github.com/<owner>/<repo>[.git], owned as above. <remote-branch> must match
 #   ^[A-Za-z0-9][A-Za-z0-9._/-]*$, not start with refs/, not contain .., and not be the
 #   repository's default branch. Every commit that would be new on the target, that is
@@ -42,8 +54,7 @@
 #   not used. Target SHAs this repository does not have are left out, which can only widen the
 #   set checked. More than 500 new commits is refused.
 # draft-pr: <base-repo> is <owner>/<repo>, owned as above; <head> is <branch> or <login>:<branch>;
-#   <body-file> must resolve, with no symlink at any level, to a regular file of at most 64 KB
-#   inside <run>/proposals/. Runs exactly
+#   the title is the one line of <title-file> (at most 256 characters). Runs exactly
 #     gh pr create --draft --repo=<base-repo> --head=<head> --base=<base-branch> --title=<title> --body-file=<body-file>
 #   after checking the title and body: they may contain no @ at all, no < (HTML) and no HTML
 #   entity (&#64;, &#x40;, &commat;), with no exemption; then references and links (below) and
@@ -61,8 +72,8 @@ set -euo pipefail
 
 usage() {
   echo "usage: auto-action.sh save-sel <run> <SEL...>" >&2
-  echo "       auto-action.sh push <run> [SEL...] -- <worktree> <github-url> <remote-branch>" >&2
-  echo "       auto-action.sh draft-pr <run> [SEL...] -- <base-repo> <head> <base-branch> <title> <body-file>" >&2
+  echo "       auto-action.sh push <run> [SEL...] -- <worktree> <github-url> <branch-file>" >&2
+  echo "       auto-action.sh draft-pr <run> [SEL...] -- <base-repo> <head> <base-branch> <title-file> <body-file>" >&2
   exit 2
 }
 [ $# -ge 2 ] || usage
@@ -170,13 +181,15 @@ levels="autonomy.json $file_level, recomputed $brain_level"
 need=1; [ "$action" = draft-pr ] && need=2
 [ "$r" -ge "$need" ] || refuse "$action needs autonomy ${names[$need]} or above; this run has $level"
 
-login=$(gh api user -q .login 2>/dev/null) || refuse "cannot read the GitHub login (gh api user)"
+# ghx: gh pinned to github.com, with no enterprise token.
+ghx() { env -u GH_ENTERPRISE_TOKEN -u GITHUB_ENTERPRISE_TOKEN GH_HOST=github.com gh "$@"; }
+login=$(ghx api user -q .login 2>/dev/null) || refuse "cannot read the GitHub login (gh api user)"
 [[ "$login" =~ ^[A-Za-z0-9-]+$ ]] || refuse "unexpected GitHub login: $login"
 
 # repo_info <owner/repo>: prints "<owner login> <nameWithOwner> <default branch>", or fails.
 repo_info() {
   local j
-  j=$(gh repo view "$1" --json owner,nameWithOwner,defaultBranchRef 2>/dev/null) || return 1
+  j=$(ghx repo view "$1" --json owner,nameWithOwner,defaultBranchRef 2>/dev/null) || return 1
   # shellcheck disable=SC2016  # JavaScript, not shell
   node -e '
     const j = JSON.parse(process.argv[1]);
@@ -200,6 +213,37 @@ valid_branch() {
   case "$1" in refs/*|*..*) return 1 ;; esac
   git check-ref-format "refs/heads/$1" 2>/dev/null
 }
+# proposal_file <path> <max bytes> <what>: refuses unless <path> is absolute, inside
+# <run>/proposals/, has no symlink, ., .. or empty part, and is a regular file of at most
+# <max bytes>. Sets pf to the checked path.
+proposal_file() {
+  local f=$1 max=$2 what=$3 rel='' pre part size props="$run/proposals"
+  case "$f" in /*) ;; *) refuse "the $what must be an absolute path" ;; esac
+  [ -d "$props" ] && [ ! -L "$props" ] || refuse "no proposals folder"
+  for pre in "$props/" "$run_arg/proposals/"; do
+    case "$f" in "$pre"*) rel=${f#"$pre"}; break ;; esac
+  done
+  [ -n "$rel" ] || refuse "the $what must be inside $props"
+  pf=$props
+  IFS=/ read -r -a parts <<< "$rel"
+  for part in "${parts[@]}"; do
+    case "$part" in ''|.|..) refuse "the $what path has an empty, . or .. part" ;; esac
+    pf="$pf/$part"
+    [ -L "$pf" ] && refuse "the $what path has a symlink: $pf"
+  done
+  [ -f "$pf" ] || refuse "the $what is not a regular file: $pf"
+  size=$(wc -c < "$pf" | tr -d ' ')
+  [ "$size" -le "$max" ] || refuse "the $what is over $max bytes ($size bytes)"
+  return 0
+}
+# one_line <file>: its content without the final newline; fails if more than one line remains.
+one_line() {
+  local v
+  v=$(cat "$1"; printf x); v=${v%x}; v=${v%$'\n'}
+  case "$v" in *$'\n'*|*$'\r'*) return 1 ;; esac
+  printf '%s' "$v"
+}
+
 # check_text <what> <text> <pr|commit>: refuses mentions, cross-repository references, links to
 # GitHub repositories of other owners, and anything `check-text` finds (AI attribution, secrets).
 # pr (a draft PR's title and body, which GitHub renders as Markdown and HTML): any @, any < and
@@ -226,8 +270,10 @@ check_text() {
 }
 
 if [ "$action" = push ]; then
-  [ ${#args[@]} -eq 3 ] || refuse "push takes exactly <worktree> <github-url> <remote-branch>, got ${#args[@]} arguments"
-  wt=${args[0]}; url=${args[1]}; rb=${args[2]}
+  [ ${#args[@]} -eq 3 ] || refuse "push takes exactly <worktree> <github-url> <branch-file>, got ${#args[@]} arguments"
+  wt=${args[0]}; url=${args[1]}
+  proposal_file "${args[2]}" 1024 "branch file"
+  rb=$(one_line "$pf") || refuse "the branch file must hold one line"
   [ -d "$wt" ] && [ -d "$run/worktree" ] && [ "$(cd "$wt" && pwd -P)" = "$(cd "$run/worktree" && pwd -P)" ] \
     || refuse "the worktree must be $run/worktree"
   wt="$run/worktree"
@@ -252,7 +298,10 @@ if [ "$action" = push ]; then
   # The commits that would be new on the target: not reachable from any of its refs, nor from
   # the run's recorded upstream.
   [ -f "$run/upstream-shas.txt" ] || refuse "no upstream-shas.txt"
-  remote=$("$sgit" -C "$wt" ls-remote "$url" 2>/dev/null) || refuse "cannot list the refs of $url"
+  remote=$(GIT_TERMINAL_PROMPT=0 "$sgit" -C "$wt" ls-remote "$url" 2>/dev/null) || refuse "cannot list the refs of $url"
+  while read -r _ ref; do
+    [ "$(lc "$ref")" = "$(lc "refs/heads/$rb")" ] && refuse "the branch $rb already exists on $owner/$repo; pushing to it needs the owner's yes"
+  done <<< "$remote"
   not=()
   while IFS= read -r sha; do
     [[ "$sha" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] || continue
@@ -270,11 +319,16 @@ if [ "$action" = push ]; then
       || refuse "cannot read the new commits' diffs"
     printf '%s\n' "$diffs" | "$brain" check-diff > /dev/null 2>&1 || refuse "a new commit's diff has a secret (check-diff)"
   fi
-  cmd=("$sgit" -C "$wt" -c push.followTags=false -c push.pushOption= -c push.recurseSubmodules=no
+  cmd=(env GIT_TERMINAL_PROMPT=0 "$sgit" -C "$wt" -c push.followTags=false -c push.pushOption= -c push.recurseSubmodules=no
        push "$url" "refs/heads/$branch:refs/heads/$rb")
 else
-  [ ${#args[@]} -eq 5 ] || refuse "draft-pr takes exactly <base-repo> <head> <base-branch> <title> <body-file>, got ${#args[@]} arguments"
-  base_repo=${args[0]}; head=${args[1]}; base_branch=${args[2]}; title=${args[3]}; body=${args[4]}
+  [ ${#args[@]} -eq 5 ] || refuse "draft-pr takes exactly <base-repo> <head> <base-branch> <title-file> <body-file>, got ${#args[@]} arguments"
+  base_repo=${args[0]}; head=${args[1]}; base_branch=${args[2]}
+  proposal_file "${args[3]}" 1024 "title file"
+  title=$(one_line "$pf") || refuse "the title file must hold one line"
+  [ "${#title}" -le 256 ] || refuse "the title is over 256 characters"
+  proposal_file "${args[4]}" 65536 "body file"
+  body=$pf
   [[ "$base_repo" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || refuse "the base repository must be <owner>/<repo>, not $base_repo"
   hb=$head
   case "$head" in
@@ -284,37 +338,22 @@ else
   valid_branch "$hb" || refuse "the head must be a plain branch name, not '$head'"
   valid_branch "$base_branch" || refuse "the base must be a plain branch name, not '$base_branch'"
   case "$title" in ''|-*) refuse "the title must not be empty or start with -" ;; esac
-  [ "$title" = "${title//$'\n'/}" ] || refuse "the title must be one line"
   require_owned "$base_repo"
-  # The body file: absolute, inside <run>/proposals/, no symlink at any level, regular, <= 64 KB.
-  case "$body" in /*) ;; *) refuse "the body file must be an absolute path" ;; esac
-  props="$run/proposals"
-  [ -d "$props" ] && [ ! -L "$props" ] || refuse "no proposals folder"
-  rel=
-  for pre in "$props/" "$run_arg/proposals/"; do
-    case "$body" in "$pre"*) rel=${body#"$pre"}; break ;; esac
-  done
-  [ -n "$rel" ] || refuse "the body file must be inside $props"
-  p=$props
-  IFS=/ read -r -a parts <<< "$rel"
-  for part in "${parts[@]}"; do
-    case "$part" in ''|.|..) refuse "the body file path has an empty, . or .. part" ;; esac
-    p="$p/$part"
-    [ -L "$p" ] && refuse "the body file path has a symlink: $p"
-  done
-  [ -f "$p" ] || refuse "the body file is not a regular file: $p"
-  size=$(wc -c < "$p" | tr -d ' ')
-  [ "$size" -le 65536 ] || refuse "the body file is over 64 KB ($size bytes)"
-  body=$p
   check_text "the title" "$title" pr
   check_text "the body" "$(cat "$body")" pr
-  cmd=(gh pr create --draft "--repo=$base_repo" "--head=$head" "--base=$base_branch" "--title=$title" "--body-file=$body")
+  cmd=(env -u GH_ENTERPRISE_TOKEN -u GITHUB_ENTERPRISE_TOKEN GH_HOST=github.com gh pr create --draft "--repo=$base_repo" "--head=$head" "--base=$base_branch" "--title=$title" "--body-file=$body")
 fi
 
 cmd_str=$(printf '%q ' "${cmd[@]}"); cmd_str=${cmd_str% }
 set +e; out=$("${cmd[@]}" 2>&1); rc=$?; set -e
 printf '%s\n' "$out"
 if [ "$rc" -eq 0 ]; then log "ran, exit 0" "$out"; exit 0; fi
+# A push that git could not authenticate changed nothing: the owner gets it on the card.
+if [ "$action" = push ] && grep -Eqi 'could not read (username|password)|terminal prompts disabled|authentication failed|invalid username or password|permission to .* denied|requested url returned error: 40[13]' <<< "$out"; then
+  log "refused: authentication failed (exit $rc)" "$out"
+  echo "auto-action.sh: refused: authentication failed for the push; it goes to the owner's card" >&2
+  exit 3
+fi
 log "ran and failed (exit $rc)" "$out"
 echo "auto-action.sh: $action failed (exit $rc)" >&2
 exit 1
