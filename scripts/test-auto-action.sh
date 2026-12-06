@@ -14,7 +14,7 @@ aa="$scripts/auto-action.sh"
 cli="$public/packages/brain/dist/cli.js"
 [ -f "$cli" ] || { echo "build the brain first: pnpm -r build" >&2; exit 2; }
 unset GH_TOKEN GITHUB_TOKEN SURROGENT_MODE SURROGENT_UNATTENDED SURROGENT_RUN_DIR SURROGENT_CONFIG \
-  SURROGENT_GIT_NAME SURROGENT_GIT_EMAIL
+  SURROGENT_GIT_NAME SURROGENT_GIT_EMAIL GH_STUB_REDIRECT GH_STUB_DEFAULT
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -29,18 +29,23 @@ bin="$tmp/bin"; mkdir -p "$bin"
 export GH_STUB_LOG="$tmp/gh.log" GIT_STUB_LOG="$tmp/git-urls.log" GIT_STUB_BARE="$tmp/fork.git"
 export GH_STUB_LOGIN=me-dev
 : > "$GH_STUB_LOG"; : > "$GIT_STUB_LOG"
-cat > "$bin/gh" <<'EOF'
+# The stub gh: `api user` prints the login; `repo view <r>` prints the repository's JSON, where
+# GH_STUB_REDIRECT="<from>=<to>" makes <from> resolve to <to> (a renamed or moved repository).
+cat > "$bin/gh" <<'STUB'
 #!/usr/bin/env bash
-# One line per call: the arguments joined with " | ".
 ( IFS='|'; printf '%s\n' "$*" ) >> "$GH_STUB_LOG"
 case "$1 $2" in
   "api user") echo "$GH_STUB_LOGIN" ;;
-  "repo view") echo "${GH_STUB_DEFAULT:-main}" ;;
+  "repo view")
+    nwo=$3
+    [ -n "${GH_STUB_REDIRECT:-}" ] && [ "$nwo" = "${GH_STUB_REDIRECT%%=*}" ] && nwo=${GH_STUB_REDIRECT#*=}
+    printf '{"owner":{"login":"%s"},"nameWithOwner":"%s","defaultBranchRef":{"name":"%s"}}\n' \
+      "${nwo%%/*}" "$nwo" "${GH_STUB_DEFAULT:-main}" ;;
   "pr create") echo "https://github.com/$GH_STUB_LOGIN/proj/pull/1" ;;
   *) echo "stub gh: unexpected: $*" >&2; exit 1 ;;
 esac
-EOF
-cat > "$bin/git" <<EOF
+STUB
+cat > "$bin/git" <<STUB
 #!/usr/bin/env bash
 args=()
 for a in "\$@"; do
@@ -48,7 +53,7 @@ for a in "\$@"; do
   args+=("\$a")
 done
 exec "$real_git" "\${args[@]}"
-EOF
+STUB
 chmod +x "$bin/gh" "$bin/git"
 export PATH="$bin:$PATH"
 
@@ -65,7 +70,7 @@ echo R > "$prof/prog/rules.md"
 cfg="$tmp/config.yaml"
 # setcfg <level>: the config default the brain recomputes from.
 setcfg() {
-  cat > "$cfg" <<EOF
+  cat > "$cfg" <<CFG
 attribution: ask
 autonomy:
   default: $1
@@ -80,58 +85,79 @@ roles:
 limits:
   maxRounds: 5
   plateauRounds: 2
-EOF
+CFG
 }
 export SURROGENT_CONFIG="$cfg"
 
-# The owner's checkout and a run with a worktree on branch surrogent/x, one commit ahead.
+# The owner's checkout, and runs with a worktree on branch surrogent/<name>.
 src="$tmp/src"
 git init -q "$src"
 git -C "$src" config user.email t@example.com; git -C "$src" config user.name t
 echo base > "$src/a.txt"; git -C "$src" add a.txt; git -C "$src" commit -qm base
-# mkrun <name> <commit message>: prints the run folder.
+# mkrun <name> <commit message>... [-- <SEL...>]: one commit per message; SEL (default
+# --folder <src>) saved with save-sel. Prints the run folder.
 mkrun() {
-  local run="$tmp/$1"
-  mkdir -p "$run"
+  local name=$1 run="$tmp/$1" i=0 m; shift
+  local msgs=() s=(--folder "$src")
+  while [ $# -gt 0 ] && [ "$1" != -- ]; do msgs+=("$1"); shift; done
+  if [ $# -gt 0 ]; then shift; s=("$@"); fi
+  mkdir -p "$run/proposals"
   git -C "$src" rev-parse HEAD > "$run/base.txt"
-  git -C "$src" worktree add -q -b "surrogent/$1" "$run/worktree" "$(cat "$run/base.txt")"
-  echo "surrogent/$1" > "$run/branch.txt"
+  cp "$run/base.txt" "$run/upstream-shas.txt"
+  git -C "$src" worktree add -q -b "surrogent/$name" "$run/worktree" "$(cat "$run/base.txt")"
+  echo "surrogent/$name" > "$run/branch.txt"
   echo null > "$run/identity.json"
-  echo "$1" > "$run/worktree/$1.txt"
-  git -C "$run/worktree" add "$1.txt"
-  git -C "$run/worktree" -c user.email=t@example.com -c user.name=t commit -qm "$2"
+  for m in "${msgs[@]}"; do
+    i=$((i+1)); echo "$name $i" > "$run/worktree/$name-$i.txt"
+    git -C "$run/worktree" add "$name-$i.txt"
+    git -C "$run/worktree" -c user.email=t@example.com -c user.name=t commit -qm "$m"
+  done
+  "$aa" save-sel "$run" "${s[@]}" >&2
   echo "$run"
 }
 auto() { printf '{"level":"%s","source":"config","cap":null,"capSource":null}\n' "$2" > "$1/autonomy.json"; }
-newbare() { rm -rf "$GIT_STUB_BARE"; git init -q --bare "$GIT_STUB_BARE"; }
+newbare() { rm -rf "$GIT_STUB_BARE"; "$real_git" init -q --bare "$GIT_STUB_BARE"; }
 remote_ref() { "$real_git" -C "$GIT_STUB_BARE" rev-parse --verify --quiet "$1" || true; }
+remote_refs() { "$real_git" -C "$GIT_STUB_BARE" for-each-ref --format='%(refname)'; }
 url=https://github.com/Me-Dev/fork
 
 run=$(mkrun r1 "Fix the parser")
 head=$(git -C "$run/worktree" rev-parse HEAD)
-sel=(--folder "$tmp/src")
+
+# --- save-sel ---
+[ "$(node -e 'process.stdout.write(JSON.stringify(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))))' "$run/sel.json")" \
+  = "{\"folder\":\"$src\",\"repo\":null,\"profiles\":[]}" ] && ok "save-sel: writes sel.json" || bad "save-sel: $(cat "$run/sel.json")"
+"$aa" save-sel "$run" --folder "$src" && ok "save-sel: the same SEL again is fine" || bad "save-sel same"
+set +e; "$aa" save-sel "$run" --folder "$src" --use prog 2>/dev/null; c=$?; set -e
+[ "$c" -eq 3 ] && ! grep -q prog "$run/sel.json" && ok "save-sel: a different SEL never replaces sel.json" || bad "save-sel different: exit $c"
+mkdir -p "$tmp/r-bad"
+set +e; "$aa" save-sel "$tmp/r-bad" --folder "$src" --config x 2>/dev/null; c=$?; set -e
+[ "$c" -eq 3 ] && [ ! -e "$tmp/r-bad/sel.json" ] && ok "save-sel: only --repo, --folder and --use" || bad "save-sel --config: exit $c"
 
 # --- push: allowed to the owner's own fork (owner compared case-insensitively) ---
 setcfg review; auto "$run" review; newbare
-set +e; out=$("$aa" push "$run" "${sel[@]}" -- "$run/worktree" "$url" feature-x 2>&1); code=$?; set -e
+set +e; out=$("$aa" push "$run" -- "$run/worktree" "$url" feature-x 2>&1); code=$?; set -e
 [ "$code" -eq 0 ] && [ "$(remote_ref refs/heads/feature-x)" = "$head" ] && [ "$(tail -n 1 "$GIT_STUB_LOG")" = "$url" ] \
   && grep -q '^## auto (autonomy=review): push' "$run/actions.md" && grep -qF 'refs/heads/surrogent/r1:refs/heads/feature-x' "$run/actions.md" \
   && ok "push: the run's branch goes to the owner's fork, logged as auto (autonomy=review)" || bad "push allowed (exit $code): $out"
-! "$real_git" -C "$GIT_STUB_BARE" for-each-ref --format='%(refname)' | grep -qv '^refs/heads/feature-x$' \
-  && ok "push: only that one branch reaches the remote" || bad "push: other refs: $("$real_git" -C "$GIT_STUB_BARE" for-each-ref)"
-"$aa" push "$run" "${sel[@]}" -- "$run/worktree" "$url.git" feature-y > /dev/null 2>&1 && [ "$(remote_ref refs/heads/feature-y)" = "$head" ] \
-  && ok "push: a .git URL works too" || bad "push .git URL"
+! remote_refs | grep -qv '^refs/heads/feature-x$' \
+  && ok "push: only that one branch reaches the remote" || bad "push: other refs: $(remote_refs)"
+"$aa" push "$run" --folder "$src" -- "$run/worktree" "$url.git" feature-y > /dev/null 2>&1 && [ "$(remote_ref refs/heads/feature-y)" = "$head" ] \
+  && ok "push: a .git URL, and SEL in argv equal to sel.json" || bad "push .git URL"
 
 # refused_push <label> <args after --...>: exit 3, nothing new on the remote, the refusal logged.
+# PUSH_RUN (default $run) and PUSH_SEL (default none) choose the run and the argv SEL.
 refused_push() {
-  local label=$1 before after code out; shift
-  newbare; before=$(wc -l < "$run/actions.md")
-  set +e; out=$("$aa" push "$run" "${sel[@]}" -- "$@" 2>&1); code=$?; set -e
-  after=$("$real_git" -C "$GIT_STUB_BARE" for-each-ref --format='%(refname)')
-  if [ "$code" -eq 3 ] && [ -z "$after" ] && grep -q 'refused' <<< "$out" \
-     && [ "$(wc -l < "$run/actions.md")" -gt "$before" ] && tail -n 5 "$run/actions.md" | grep -q 'refused'; then
+  local label=$1 before code out r=${PUSH_RUN:-$run}; shift
+  newbare; before=$({ cat "$r/actions.md" 2>/dev/null || true; } | wc -l)
+  set +e
+  # shellcheck disable=SC2086  # PUSH_SEL is a word list written in this file
+  out=$("$aa" push "$r" ${PUSH_SEL:-} -- "$@" 2>&1); code=$?
+  set -e
+  if [ "$code" -eq 3 ] && [ -z "$(remote_refs)" ] && grep -q 'refused' <<< "$out" \
+     && [ "$(wc -l < "$r/actions.md")" -gt "$before" ] && tail -n 5 "$r/actions.md" | grep -q 'refused'; then
     ok "push refused: $label ($(grep -o 'refused: .*' <<< "$out" | head -n 1))"
-  else bad "push not refused: $label (exit $code, refs: $after): $out"; fi
+  else bad "push not refused: $label (exit $code, refs: $(remote_refs)): $out"; fi
 }
 refused_push "a tag as the remote branch (refs/tags/v1)" "$run/worktree" "$url" refs/tags/v1
 refused_push "a refs/ path" "$run/worktree" "$url" refs/heads/x
@@ -147,6 +173,8 @@ refused_push "the default branch" "$run/worktree" "$url" main
 refused_push "the default branch in another case" "$run/worktree" "$url" Main
 GH_STUB_DEFAULT=develop refused_push "the default branch when it is not main" "$run/worktree" "$url" develop
 refused_push "a repository of another owner" "$run/worktree" https://github.com/other/fork feature-x
+GH_STUB_REDIRECT="Me-Dev/fork=other/fork" refused_push "a name that redirects to another owner's repository" "$run/worktree" "$url" feature-x
+GH_STUB_REDIRECT="Me-Dev/fork=Me-Dev/renamed" refused_push "a name that redirects to a renamed repository" "$run/worktree" "$url" feature-x
 refused_push "a non-GitHub URL" "$run/worktree" https://gitlab.com/Me-Dev/fork feature-x
 refused_push "an ssh URL" "$run/worktree" git@github.com:Me-Dev/fork.git feature-x
 refused_push "a look-alike host" "$run/worktree" https://github.com.example.net/Me-Dev/fork feature-x
@@ -162,7 +190,7 @@ refused_push "a pushInsteadOf that would redirect the URL" "$run/worktree" "$url
 refused_push "an insteadOf that would redirect the URL" "$run/worktree" "$url" feature-x
 "$real_git" -C "$src" config --unset url."https://github.com/other/".insteadOf
 
-# The level: recomputed by the brain, the lower of that and autonomy.json wins.
+# The level: recomputed by the brain from sel.json, the lower of that and autonomy.json wins.
 setcfg ask; auto "$run" trusted
 refused_push "autonomy.json raised to trusted while the recomputed level is ask" "$run/worktree" "$url" feature-x
 setcfg trusted; rm -f "$run/autonomy.json"
@@ -172,30 +200,49 @@ refused_push "an unparseable autonomy.json counts as ask" "$run/worktree" "$url"
 auto "$run" yolo
 refused_push "an unknown level in autonomy.json counts as ask" "$run/worktree" "$url" feature-x
 setcfg review; auto "$run" review
-sel=(--folder "$tmp/src" --config "$tmp/evil.yaml")
-refused_push "SEL with --config (only --repo, --folder and --use)" "$run/worktree" "$url" feature-x
-sel=(--folder "$tmp/src")
+PUSH_SEL="--folder $src --config $tmp/evil.yaml" refused_push "SEL in argv with --config" "$run/worktree" "$url" feature-x
+PUSH_SEL="--folder $tmp" refused_push "SEL in argv that differs from sel.json" "$run/worktree" "$url" feature-x
+mv "$run/sel.json" "$run/sel.json.away"
+refused_push "no sel.json" "$run/worktree" "$url" feature-x
+mv "$run/sel.json.away" "$run/sel.json"
 SURROGENT_MODE=backtest refused_push "backtest mode" "$run/worktree" "$url" feature-x
 SURROGENT_UNATTENDED=1 refused_push "an unattended run" "$run/worktree" "$url" feature-x
 
-# Commit messages that would notify someone outside the owner's repositories.
-for m in "Fix the parser, thanks @someone" "Fixes other-org/proj#12" "See https://github.com/other-org/proj/issues/3"; do
-  n=$((${n:-1} + 1)); r=$(mkrun "m$n" "$m"); auto "$r" review
-  newbare
-  set +e; out=$("$aa" push "$r" "${sel[@]}" -- "$r/worktree" "$url" feature-x 2>&1); code=$?; set -e
-  [ "$code" -eq 3 ] && [ -z "$("$real_git" -C "$GIT_STUB_BARE" for-each-ref)" ] \
-    && ok "push refused: a commit message with \"$m\"" || bad "push with commit message \"$m\" (exit $code): $out"
+# Commit messages and diffs of every commit that would be new on the target.
+n=1
+for m in "Fix the parser, thanks @someone" "@someone fixed it" "Fix (@someone)" "Fix, see:@someone" \
+         "Fixes other-org/proj#12" "See https://github.com/other-org/proj/issues/3" "Fix it
+
+Generated with Copilot"; do
+  n=$((n + 1)); r=$(mkrun "m$n" "$m"); auto "$r" review
+  PUSH_RUN=$r refused_push "a commit message with \"${m%%$'\n'*}\"" "$r/worktree" "$url" feature-x
 done
-r=$(mkrun m9 "$(printf 'Fix the parser\n\nSigned-off-by: T Dev <t@example.com>')"); auto "$r" review; newbare
-"$aa" push "$r" "${sel[@]}" -- "$r/worktree" "$url" feature-x > /dev/null 2>&1 \
-  && ok "push: an email address in a commit message is not a mention" || bad "push with an email in a commit message"
+r=$(mkrun m-email "Fix the parser
+
+Reported-by: T Dev <t.dev@example.com>, see also a-b@sub.example.org"); auto "$r" review; newbare
+"$aa" push "$r" -- "$r/worktree" "$url" feature-x > /dev/null 2>&1 \
+  && ok "push: email addresses in a commit message are not mentions" || bad "push with emails in a commit message"
+r=$(mkrun m-secret "Add config"); auto "$r" review
+printf 'key = %s\n' "AKI""A$(printf 'Q%.0s' 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)" > "$r/worktree/conf.txt"
+git -C "$r/worktree" add conf.txt; git -C "$r/worktree" -c user.email=t@example.com -c user.name=t commit -qm "Add key"
+PUSH_RUN=$r refused_push "a secret in a new commit's diff" "$r/worktree" "$url" feature-x
+# A mention in an earlier commit: refused while that commit is new on the target, whatever base.txt says.
+r=$(mkrun m-range "Thanks @someone" "Fix the parser"); auto "$r" review
+git -C "$r/worktree" rev-parse HEAD > "$r/base.txt"   # base.txt moved past the mention
+PUSH_RUN=$r refused_push "a mention in a commit base.txt skips but the target lacks" "$r/worktree" "$url" feature-x
+newbare; "$real_git" -C "$r/worktree" push -q "$GIT_STUB_BARE" "HEAD~1:refs/heads/older"
+set +e; out=$("$aa" push "$r" -- "$r/worktree" "$url" feature-x 2>&1); code=$?; set -e
+[ "$code" -eq 0 ] && [ "$(remote_ref refs/heads/feature-x)" = "$(git -C "$r/worktree" rev-parse HEAD)" ] \
+  && ok "push: a commit the target already has is not checked again" || bad "push with the mention already on the target (exit $code): $out"
+r=$(mkrun m-noup "Fix the parser"); auto "$r" review; rm "$r/upstream-shas.txt"
+PUSH_RUN=$r refused_push "no upstream-shas.txt" "$r/worktree" "$url" feature-x
 
 # --- draft-pr ---
-body="$tmp/body.md"
-printf 'Fixes #3.\n\nSee https://github.com/Me-Dev/proj/pull/2.\n' > "$body"
+body="$run/proposals/1-pr-body.md"
+printf 'Fixes #3.\n\nSee https://github.com/Me-Dev/proj/pull/2, reported by t@example.com.\n' > "$body"
 setcfg trusted; auto "$run" trusted
 : > "$GH_STUB_LOG"
-set +e; out=$("$aa" draft-pr "$run" "${sel[@]}" -- Me-Dev/proj me-dev:feature-x main "Fix the parser" "$body" 2>&1); code=$?; set -e
+set +e; out=$("$aa" draft-pr "$run" -- Me-Dev/proj me-dev:feature-x main "Fix the parser" "$body" 2>&1); code=$?; set -e
 want="pr|create|--draft|--repo=Me-Dev/proj|--head=me-dev:feature-x|--base=main|--title=Fix the parser|--body-file=$body"
 [ "$code" -eq 0 ] && grep -qxF "$want" "$GH_STUB_LOG" && grep -q '^## auto (autonomy=trusted): draft-pr' "$run/actions.md" \
   && grep -q 'pull/1' "$run/actions.md" \
@@ -203,42 +250,64 @@ want="pr|create|--draft|--repo=Me-Dev/proj|--head=me-dev:feature-x|--base=main|-
 
 # refused_pr <label> <args after --...>: exit 3, gh pr create never called, the refusal logged.
 refused_pr() {
-  local label=$1 code out; shift
+  local label=$1 code out r=${PR_RUN:-$run}; shift
   : > "$GH_STUB_LOG"
-  set +e; out=$("$aa" draft-pr "$run" "${sel[@]}" -- "$@" 2>&1); code=$?; set -e
-  if [ "$code" -eq 3 ] && ! grep -q '^pr|create' "$GH_STUB_LOG" && tail -n 5 "$run/actions.md" | grep -q 'refused'; then
+  set +e; out=$("$aa" draft-pr "$r" -- "$@" 2>&1); code=$?; set -e
+  if [ "$code" -eq 3 ] && ! grep -q '^pr|create' "$GH_STUB_LOG" && tail -n 5 "$r/actions.md" | grep -q 'refused'; then
     ok "draft-pr refused: $label ($(grep -o 'refused: .*' <<< "$out" | head -n 1))"
   else bad "draft-pr not refused: $label (exit $code): $out; gh: $(cat "$GH_STUB_LOG")"; fi
 }
+# pb <file> <text>: a body file in the run's proposals folder; prints its path.
+pb() { printf '%s\n' "$2" > "$run/proposals/$1"; echo "$run/proposals/$1"; }
 refused_pr "a base repository of another owner" other-org/proj me-dev:feature-x main "Fix" "$body"
+GH_STUB_REDIRECT="Me-Dev/proj=other-org/proj" refused_pr "a base that redirects to another owner's repository" Me-Dev/proj feature-x main "Fix" "$body"
+GH_STUB_REDIRECT="Me-Dev/proj=Me-Dev/renamed" refused_pr "a base that redirects to a renamed repository" Me-Dev/proj feature-x main "Fix" "$body"
 refused_pr "a head of another owner" Me-Dev/proj other:feature-x main "Fix" "$body"
 refused_pr "an @mention in the title" Me-Dev/proj feature-x main "Fix, cc @someone" "$body"
-printf 'Thanks @someone.\n' > "$tmp/b-mention.md"
-refused_pr "an @mention in the body" Me-Dev/proj feature-x main "Fix" "$tmp/b-mention.md"
-printf 'Fixes other-org/proj#12.\n' > "$tmp/b-xref.md"
-refused_pr "a cross-repository reference in the body" Me-Dev/proj feature-x main "Fix" "$tmp/b-xref.md"
+refused_pr "an @mention at the start of a line" Me-Dev/proj feature-x main "Fix" "$(pb b1.md '@someone please look')"
+refused_pr "an @mention in parentheses" Me-Dev/proj feature-x main "Fix" "$(pb b2.md 'Fix (thanks @someone)')"
+refused_pr "an @mention after punctuation" Me-Dev/proj feature-x main "Fix" "$(pb b3.md 'Fix,@someone')"
+refused_pr "a team mention" Me-Dev/proj feature-x main "Fix" "$(pb b4.md 'cc @org/team')"
+refused_pr "a cross-repository reference in the body" Me-Dev/proj feature-x main "Fix" "$(pb b5.md 'Fixes other-org/proj#12.')"
 refused_pr "a cross-repository reference in the title" Me-Dev/proj feature-x main "Fix other-org/proj#12" "$body"
-printf 'See https://github.com/other-org/proj/issues/3.\n' > "$tmp/b-url.md"
-refused_pr "a link to a repository the owner does not own" Me-Dev/proj feature-x main "Fix" "$tmp/b-url.md"
+refused_pr "a link to a repository the owner does not own" Me-Dev/proj feature-x main "Fix" "$(pb b6.md 'See https://github.com/other-org/proj/issues/3.')"
+refused_pr "AI attribution in the body" Me-Dev/proj feature-x main "Fix" "$(pb b7.md 'Generated with Copilot')"
 refused_pr "an extra flag after the body file" Me-Dev/proj feature-x main "Fix" "$body" --label=bug
 refused_pr "a flag as the title" Me-Dev/proj feature-x main "--label=bug" "$body"
 refused_pr "a flag as the head" Me-Dev/proj --reviewer=other main "Fix" "$body"
 refused_pr "a flag as the base branch" Me-Dev/proj feature-x --assignee=other "Fix" "$body"
-refused_pr "a missing body file" Me-Dev/proj feature-x main "Fix" "$tmp/nope.md"
+refused_pr "a missing body file" Me-Dev/proj feature-x main "Fix" "$run/proposals/nope.md"
+printf 'Fix\n' > "$tmp/outside.md"
+refused_pr "a body file outside proposals/" Me-Dev/proj feature-x main "Fix" "$tmp/outside.md"
+refused_pr "a body file reached through .." Me-Dev/proj feature-x main "Fix" "$run/proposals/../branch.txt"
+ln -s "$body" "$run/proposals/link.md"
+refused_pr "a body file that is a symlink" Me-Dev/proj feature-x main "Fix" "$run/proposals/link.md"
+mkdir -p "$tmp/elsewhere"; printf 'Fix\n' > "$tmp/elsewhere/b.md"; ln -s "$tmp/elsewhere" "$run/proposals/dir"
+refused_pr "a body file under a symlinked folder" Me-Dev/proj feature-x main "Fix" "$run/proposals/dir/b.md"
+mkdir -p "$run/proposals/sub"; ln -s "$run/proposals" "$run/proposals/sub/up"
+refused_pr "a body file reached through a symlink back into proposals/" Me-Dev/proj feature-x main "Fix" "$run/proposals/sub/up/1-pr-body.md"
+mkfifo "$run/proposals/fifo.md"
+refused_pr "a body file that is not a regular file" Me-Dev/proj feature-x main "Fix" "$run/proposals/fifo.md"
+head -c 65537 /dev/zero | tr '\0' 'a' > "$run/proposals/big.md"
+refused_pr "a body file over 64 KB" Me-Dev/proj feature-x main "Fix" "$run/proposals/big.md"
+head -c 65536 /dev/zero | tr '\0' 'a' > "$run/proposals/max.md"
+: > "$GH_STUB_LOG"
+"$aa" draft-pr "$run" -- Me-Dev/proj feature-x main "Fix" "$run/proposals/max.md" > /dev/null 2>&1 && grep -q '^pr|create' "$GH_STUB_LOG" \
+  && ok "draft-pr: a body of exactly 64 KB is fine" || bad "draft-pr 64 KB body"
 refused_pr "too few arguments" Me-Dev/proj feature-x main "Fix"
 setcfg review; auto "$run" review
 refused_pr "the review level" Me-Dev/proj feature-x main "Fix" "$body"
 setcfg review; auto "$run" trusted
 refused_pr "autonomy.json raised to trusted while the recomputed level is review" Me-Dev/proj feature-x main "Fix" "$body"
-setcfg trusted; auto "$run" trusted; sel=(--folder "$tmp/src" --use prog)
-refused_pr "a program cap of review (--use prog)" Me-Dev/proj feature-x main "Fix" "$body"
-sel=(--folder "$tmp/src")
 setcfg trusted; rm -f "$run/autonomy.json"
 refused_pr "a missing autonomy.json counts as ask" Me-Dev/proj feature-x main "Fix" "$body"
+rp=$(mkrun r-prog "Fix the parser" -- --folder "$src" --use prog); auto "$rp" trusted
+cp "$body" "$rp/proposals/1-pr-body.md"
+PR_RUN=$rp refused_pr "a program cap of review from sel.json (--use prog), with no SEL in argv" Me-Dev/proj feature-x main "Fix" "$rp/proposals/1-pr-body.md"
 
 # --- usage ---
 set +e; "$aa" push > /dev/null 2>&1; c1=$?; "$aa" merge "$run" -- x > /dev/null 2>&1; c2=$?
-"$aa" push "$run" "${sel[@]}" "$run/worktree" "$url" feature-x > /dev/null 2>&1; c3=$?; set -e
+"$aa" push "$run" "$run/worktree" "$url" feature-x > /dev/null 2>&1; c3=$?; set -e
 [ "$c1" -eq 2 ] && [ "$c2" -eq 2 ] && [ "$c3" -eq 2 ] && ok "usage errors exit 2 (no arguments, unknown action, no --)" \
   || bad "usage exits: $c1 $c2 $c3"
 
