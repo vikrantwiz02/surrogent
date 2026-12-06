@@ -27,6 +27,9 @@ describe('public profiles', () => {
     expect(p.checklist.some(c => c.gate)).toBe(true);
     // The owner's _personal profile sets the commit identity, never a public program.
     expect(p.identity).toBeUndefined();
+    // Programs judge the contributor's own understanding: never above review.
+    expect(p.autonomyCap).toBe('review');
+    expect(p.autonomy).toBeUndefined();
   });
 
   it.each(programs)('%s rules are all sourced and dated', name => {
