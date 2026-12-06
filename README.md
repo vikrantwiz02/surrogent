@@ -106,7 +106,7 @@ What these settings mean, so you can decide:
 
 - `"Bash"` allows every shell command the agent writes, without asking. Rules for single commands do not work here, because the skill's commands start with variables and quoted paths that Claude Code cannot match against a prefix. Those commands run as you, with your environment, your files and the network. Only the project's own checks and test commands go through the checks sandbox (see "Security limits"); git, file reads and anything else the agent runs do not.
 - `"Read"` allows reading any file without asking; with `"Bash"` allowed, `cat` could do that anyway. `Edit(...)` rules, which also cover the Write tool, allow changes only in the run folders and the lessons folder.
-- The `ask` rules make Claude Code ask before common outward commands even though Bash is allowed. Claude Code matches each rule as a command prefix with `*` as a wildcard (the syntax `claude --help` shows, `Bash(git *)`), so a differently spelled command, such as `git -C <dir> push`, may not match. The skill runs git through its `safe-git.sh` wrapper (see "Security limits"), so its push command starts with that script's path; the `*safe-git.sh* push *` rule is meant for it, but a rule that starts with a wildcard has not been tested. They are a second net, not the guarantee: the skill itself runs no outward action without your yes to that exact item.
+- The `ask` rules make Claude Code ask before common outward commands even though Bash is allowed. Claude Code matches each rule as a command prefix with `*` as a wildcard (the syntax `claude --help` shows, `Bash(git *)`), so a differently spelled command, such as `git -C <dir> push`, may not match. The skill runs git through its `safe-git.sh` wrapper (see "Security limits"), so its push command starts with that script's path; the `*safe-git.sh* push *` rule is meant for it, but a rule that starts with a wildcard has not been tested. They are a second net, not the guarantee: the skill itself runs no outward action without your yes to that exact item, except what your autonomy level allows (see "Autonomy levels"), and an unattended run runs none.
 - The `deny` rules keep the agent from removing, moving, overwriting or editing a `needs-owner` marker (see "Security limits"), so a stopped run stays stopped until you look. Like the `ask` rules they match command prefixes and wildcards, so a differently spelled command (`/bin/rm`, a path in a variable, `find … -delete`) may slip past them; they are a second net. They have not been tested. If you set `SURROGENT_RUN_DIR` or `SURROGENT_STATE_DIR`, change the Edit and Write paths to match.
 - `--strict-mcp-config` (with no `--mcp-config`, or an empty one) means the session has none of your MCP servers, so it has no MCP tool that could act outward. Leave it out only if the run needs a server, and then list just that one in `--mcp-config`.
 - `SURROGENT_CHECKS_APPROVED=1` means: run each workspace's `checks.sh` without showing it to you first. It covers only those local commands, and the run's `summary.md` says it was used. Every outward action (push, pull request, comment, issue, release) still waits for your explicit yes to that exact item, whatever you set: an unattended run ends with its proposals written to files in the run folder.
@@ -229,7 +229,7 @@ Different work needs different rules. Surrogent merges rules in seven layers. Th
 A profile is a folder under `profiles/<name>/`:
 
 ```
-match.yaml       which work it applies to (repo patterns, local folder globs), and optionally the commit identity
+match.yaml       which work it applies to (repo patterns, local folder globs), and optionally the commit identity and autonomy
 rules.md         how to behave
 checklist.yaml   extra 10/10 items the grader must check
 ```
@@ -251,6 +251,32 @@ identity: { name: "Your Name", email: "you@example.com" }
 - **Conflicts.** Two matched profiles at the same layer with different identities stop the run (the brain exits 2 naming both); it never picks one.
 - **Overlays.** An overlay profile's identity replaces the public profile's of the same name, and the overlay's `_personal/match.yaml` replaces the public template. The public program profiles set none: put your identity in your overlay.
 - **How it is applied.** `surrogent-brain identity` (or the `identity` field of `surrogent-brain profiles`) prints the resolved identity, or `null`. The skill writes it to `identity.json` in the run folder; `safe-git.sh` passes it as `-c user.name=… -c user.email=…` (and `GIT_AUTHOR_*`/`GIT_COMMITTER_*`) to every git command in the run's worktree, and `record-round.sh` fails the round's `commit-identity` gate if any commit the run made has another author or committer email. The run's commits are every commit reachable from its HEAD except those reachable from the base commit or from a SHA in the run's `upstream-shas.txt`: the remote-tracking refs at the run's start, plus whatever `safe-git.sh` fetches during the run from a real remote (only refs that fetch changed and the `FETCH_HEAD` entries it wrote, so an IDE autofetch beforehand does not matter; never from `.`, a local path or a `file://` URL, and never a SHA that reaches a commit already on a local branch, HEAD or their reflogs). Only these fixed SHAs count, never live refs, so moving a ref cannot hide a commit, and merging or rebasing onto upstream fetched through `safe-git.sh` is fine. `safe-git.sh` adds `--reset-author` to `commit --amend` and re-authors a completed cherry-pick, because plain git keeps the original author for both. Outside a run, `safe-git.sh` also takes `SURROGENT_GIT_NAME` and `SURROGENT_GIT_EMAIL`. The run's `summary.md` states the identity used.
+
+### Autonomy levels
+
+By default a run asks before every outward action. The autonomy level lets it ask only by exception:
+
+| Level | Runs without asking | Still asks |
+|---|---|---|
+| `ask` (default) | nothing outward | every push, PR and comment, one at a time |
+| `review` | pushing the run's branch to a repository you own, such as your fork | PRs and comments, together on one card you answer once |
+| `trusted` | that push, and opening a **draft** PR into a repository you own | comments, issues, non-draft PRs, anything in a repository you do not own |
+| `full` | reserved: acts as `trusted` | |
+
+Set the default in `config.yaml` (`autonomy: { default: review }`) and per profile in `match.yaml`:
+
+```yaml
+layer: org
+repos: ["your-login/*"]
+autonomy: trusted
+```
+
+- **Which one applies.** Like the identity: the most specific matched layer that sets `autonomy` wins (org, then program), else the config default. Two matched profiles at that layer that disagree give the lower level.
+- **Caps.** `autonomy_cap: <level>` in a profile's `match.yaml` limits the level for any task that matches it; the lowest cap among the matched profiles applies. An overlay can lower a profile's cap but never raise it. Every public program profile ships with `autonomy_cap: review`, because programs judge your own understanding of the work; since the public program profiles match no repositories, the cap applies when the task names the program (or `Use profiles:`) or your overlay adds repositories to it.
+- **How it acts.** The skill runs an action without asking only through `skill/surrogent/scripts/auto-action.sh`, which accepts two exact shapes and refuses everything else: a push of the run's own branch to a plain, non-default branch of `https://github.com/<you>/<repo>`, and `gh pr create --draft` into a repository you own, with its title and body read from files in the run's `proposals/` folder (proposal text is never put on a command line); an automatic draft PR's title and body must contain no `@`, no HTML and no HTML entities. A push never goes to a branch that already exists on the target, `gh` is pinned to github.com, and a push that cannot authenticate (for example with SSH-only credentials) comes to you on the card instead of stopping the run. "You own" is checked by the repository's current name too, so a renamed or moved repository does not pass by its old one. Nothing it sends may @mention anyone, reference `owner/repo#N`, link to another owner's repository, or carry AI attribution or a secret: for a push that covers the message and diff of every commit the target does not already have (an email address in a commit message is fine). It works out the level again itself, from the selection the run saved in `sel.json`, and takes the lower of that and the run's `autonomy.json`. Whatever it refuses comes to you on the card. Like the checks sandbox, this guards against accidents, not against a hostile agent: a subagent with Bash can write the run folder or run `gh` itself (see "Security limits").
+- **Always asked.** At every level: merge, release, tag, force-push, deleting branches or comments, pushing to a default branch, labels, reviews of other people's PRs, the lessons commit and push, and anything aimed at a repository you do not own (the card says when you have no merged PR there yet). "You own" means the repository's owner is the login `gh api user` reports.
+- **Recorded.** Every action taken without asking, and every refusal, is written to the run's `actions.md` as `auto (autonomy=<level>)`, with its command and output, and listed in `summary.md`. Backtest and unattended runs take no outward action at any level.
+- **Checking it.** `surrogent-brain autonomy --repo <owner/name>` prints `{"level", "source", "cap", "capSource"}`; an unknown value exits 2. Claude Code's own permission rules still apply: if your settings ask before `push` or `gh pr create`, Claude Code still asks.
 
 ### Overlays
 

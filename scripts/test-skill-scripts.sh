@@ -4,7 +4,7 @@
 # shellcheck disable=SC2015,SC2016
 # Tests the skill's helper scripts (skill/surrogent/scripts) against throwaway repos:
 #   run-checks.sh, verify-clean.sh and record-round.sh; then runs test-resume.sh
-#   (run-state.sh and surrogent-run).
+#   (run-state.sh and surrogent-run) and test-auto-action.sh (auto-action.sh).
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd -P)
@@ -1600,6 +1600,10 @@ grep -q '^bound' <<< "$t" && ok "run-checks.sh: the checks' TMPDIR is short enou
 # --- saving and resuming a run: run-state.sh and surrogent-run have their own suite ---
 if bash "$here/test-resume.sh" > "$tmp/test-resume.log" 2>&1; then ok "test-resume.sh: $(tail -n 1 "$tmp/test-resume.log")"
 else bad "test-resume.sh: $(grep -E '^FAIL|passed,' "$tmp/test-resume.log")"; fi
+
+# --- auto-action.sh: the only way step 8 acts without asking; its own suite ---
+if bash "$here/test-auto-action.sh" > "$tmp/test-auto-action.log" 2>&1; then ok "test-auto-action.sh: $(tail -n 1 "$tmp/test-auto-action.log")"
+else bad "test-auto-action.sh: $(grep -E '^FAIL|passed,' "$tmp/test-auto-action.log")"; fi
 
 echo "$pass passed, $failn failed"
 [ "$failn" -eq 0 ]

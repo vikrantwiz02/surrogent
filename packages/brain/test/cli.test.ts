@@ -124,6 +124,52 @@ describe('surrogent-brain cli', () => {
     }
   });
 
+  it('autonomy prints level, source, cap and capSource: ask with no setting', async () => {
+    const e = withPath(setup());
+    const r = await run(e, ['autonomy', '--repo', 'other/x']);
+    expect(r.exitCode).toBe(0);
+    expect(JSON.parse(r.stdout)).toEqual({ level: 'ask', source: 'config', cap: null, capSource: null });
+  });
+
+  it('autonomy: config default, profile level, most specific layer, lowest cap', async () => {
+    const e = withPath(setup());
+    write(e.cfg, `${cfgYaml([e.pub, e.pers])}autonomy:\n  default: review\n`);
+    write(join(e.pub, 'gsoc', 'match.yaml'), 'layer: program\nrepos: ["example-org/*"]\nautonomy: full\nautonomy_cap: review\n');
+    write(join(e.pers, 'acme', 'match.yaml'), 'layer: org\nrepos: ["acme/*", "example-org/*"]\nautonomy: trusted\n');
+    write(join(e.pers, 'acme', 'rules.md'), 'ACME');
+    write(join(e.pers, 'strict', 'match.yaml'), 'layer: program\nrepos: ["acme/strict"]\nautonomy_cap: ask\n');
+    write(join(e.pers, 'strict', 'rules.md'), 'STRICT');
+    const auto = async (args: string[]) => {
+      const r = await run(e, ['autonomy', ...args]);
+      expect(r.exitCode, r.stderr).toBe(0);
+      return JSON.parse(r.stdout);
+    };
+    expect(await auto(['--repo', 'other/x'])).toEqual({ level: 'review', source: 'config', cap: null, capSource: null });
+    expect(await auto(['--repo', 'acme/x'])).toEqual({ level: 'trusted', source: 'profile:acme', cap: null, capSource: null });
+    // org beats program for the level; the program's cap still lowers it.
+    expect(await auto(['--repo', 'example-org/x']))
+      .toEqual({ level: 'review', source: 'profile:acme', cap: 'review', capSource: 'profile:gsoc' });
+    // Two caps: the lowest applies.
+    expect(await auto(['--repo', 'acme/strict', '--use', 'gsoc']))
+      .toEqual({ level: 'ask', source: 'profile:acme', cap: 'ask', capSource: 'profile:strict' });
+  });
+
+  it('autonomy exits 2 naming the file for an unknown value in match.yaml or config', async () => {
+    const e = withPath(setup());
+    write(join(e.pub, 'gsoc', 'match.yaml'), 'layer: program\nrepos: ["example-org/*"]\nautonomy: yolo\n');
+    const r = await run(e, ['autonomy', '--repo', 'example-org/x']);
+    expect(r.exitCode).toBe(2);
+    expect(r.stdout).toBe('');
+    expect(r.stderr).toContain(join(e.pub, 'gsoc', 'match.yaml'));
+    write(join(e.pub, 'gsoc', 'match.yaml'), 'layer: program\nrepos: ["example-org/*"]\nautonomy_cap: never\n');
+    expect((await run(e, ['autonomy', '--repo', 'other/x'])).exitCode).toBe(2);
+    write(join(e.pub, 'gsoc', 'match.yaml'), 'layer: program\nrepos: ["example-org/*"]\n');
+    write(e.cfg, `${cfgYaml([e.pub, e.pers])}autonomy:\n  default: always\n`);
+    const c = await run(e, ['autonomy', '--repo', 'other/x']);
+    expect(c.exitCode).toBe(2);
+    expect(c.stderr).toMatch(/autonomy\.default/);
+  });
+
   it('rules builds layers and reads _safety from the first dir only', async () => {
     const e = withPath(setup());
     write(join(e.root, 'proj.md'), 'PROJECT-RULES');

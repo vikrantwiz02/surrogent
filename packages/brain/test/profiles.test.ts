@@ -3,7 +3,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir, homedir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { loadPersonalIdentity, loadProfiles, matchProfiles, resolveIdentity } from '../src/profiles.js';
+import { loadPersonalIdentity, loadProfiles, matchProfiles, resolveAutonomy, resolveIdentity } from '../src/profiles.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const base = join(here, 'fixtures/profiles');
@@ -200,5 +200,106 @@ describe('identity', () => {
     expect(loadPersonalIdentity([over, pub])).toEqual(OSS); // a commented-out template removes nothing
     const bad = tmpTree({ _personal: { 'match.yaml': 'layer: org\n' } });
     expect(() => loadPersonalIdentity([bad])).toThrow(join(bad, '_personal', 'match.yaml'));
+  });
+});
+
+describe('autonomy', () => {
+  const resolve = (root: string, repo: string, def: 'ask' | 'review' | 'trusted' | 'full' = 'ask') =>
+    resolveAutonomy(matchProfiles(loadProfiles([root]), { repo }), def);
+
+  it('without any setting the level is the config default, ask by default, with no cap', () => {
+    const root = tmpTree({ gsoc: prof('layer: program\nrepos: ["example-org/*"]\n') });
+    expect(resolve(root, 'example-org/x')).toEqual({ level: 'ask', source: 'config', cap: null, capSource: null });
+    expect(resolve(root, 'example-org/x', 'trusted')).toEqual({ level: 'trusted', source: 'config', cap: null, capSource: null });
+    expect(resolveAutonomy([], 'review')).toEqual({ level: 'review', source: 'config', cap: null, capSource: null });
+  });
+
+  it('a matched profile sets the level', () => {
+    const root = tmpTree({ acme: prof('layer: org\nrepos: ["acme/*"]\nautonomy: trusted\n') });
+    expect(resolve(root, 'acme/x')).toEqual({ level: 'trusted', source: 'profile:acme', cap: null, capSource: null });
+    expect(resolve(root, 'other/x', 'review')).toEqual({ level: 'review', source: 'config', cap: null, capSource: null });
+  });
+
+  it('the most specific layer that sets autonomy wins: org over program over config', () => {
+    const root = tmpTree({
+      acme: prof('layer: org\nrepos: ["acme/*"]\nautonomy: review\n'),
+      prog: prof('layer: program\nrepos: ["acme/*", "example-org/*"]\nautonomy: trusted\n'),
+      plain: prof('layer: org\nrepos: ["example-org/*"]\n'),
+    });
+    expect(resolve(root, 'acme/x', 'full')).toMatchObject({ level: 'review', source: 'profile:acme' });
+    expect(resolve(root, 'example-org/x')).toMatchObject({ level: 'trusted', source: 'profile:prog' });
+  });
+
+  it('two profiles at the winning layer that disagree: the lower level applies', () => {
+    const root = tmpTree({
+      'alpha-org': prof('layer: org\nrepos: ["shared/*"]\nautonomy: trusted\n'),
+      'zeta-org': prof('layer: org\nrepos: ["shared/*"]\nautonomy: review\n'),
+    });
+    expect(resolve(root, 'shared/x')).toMatchObject({ level: 'review', source: 'profile:zeta-org' });
+  });
+
+  it('a cap lowers the level, and never raises it', () => {
+    const root = tmpTree({
+      acme: prof('layer: org\nrepos: ["acme/*", "low/*"]\nautonomy: trusted\n'),
+      gsoc: prof('layer: program\nrepos: ["acme/*"]\nautonomy_cap: review\n'),
+      low: prof('layer: org\nrepos: ["low/*"]\nautonomy: ask\nautonomy_cap: trusted\n'),
+    });
+    expect(resolve(root, 'acme/x')).toEqual({ level: 'review', source: 'profile:acme', cap: 'review', capSource: 'profile:gsoc' });
+    expect(resolve(root, 'low/x')).toEqual({ level: 'ask', source: 'profile:low', cap: 'trusted', capSource: 'profile:low' });
+  });
+
+  it('a cap also lowers the config default', () => {
+    const root = tmpTree({ gsoc: prof('layer: program\nrepos: ["example-org/*"]\nautonomy_cap: review\n') });
+    expect(resolve(root, 'example-org/x', 'trusted'))
+      .toEqual({ level: 'review', source: 'config', cap: 'review', capSource: 'profile:gsoc' });
+  });
+
+  it('the lowest of several caps applies, whatever their layers', () => {
+    const root = tmpTree({
+      acme: prof('layer: org\nrepos: ["shared/*"]\nautonomy: full\nautonomy_cap: trusted\n'),
+      p1: prof('layer: program\nrepos: ["shared/*"]\nautonomy_cap: ask\n'),
+      p2: prof('layer: program\nrepos: ["shared/*"]\nautonomy_cap: review\n'),
+    });
+    expect(resolve(root, 'shared/x')).toEqual({ level: 'ask', source: 'profile:acme', cap: 'ask', capSource: 'profile:p1' });
+  });
+
+  it('rejects an unknown level or cap, naming the file', () => {
+    for (const bad of [
+      'layer: org\nautonomy: yolo\n',
+      'layer: org\nautonomy_cap: always\n',
+      'layer: org\nautonomy: Trusted\n',
+      'layer: org\nautonomy-cap: review\n',
+    ]) {
+      const root = tmpProfile({ 'match.yaml': bad, 'rules.md': 'x' });
+      expect(() => loadProfiles([root]), bad).toThrow(join(root, 'p', 'match.yaml'));
+    }
+  });
+
+  it('overlay merge: an overlay level replaces the public one; without one the public one stays', () => {
+    const pub = tmpTree({
+      gsoc: prof('layer: program\nrepos: []\nautonomy_cap: review\n'),
+      acme: prof('layer: org\nrepos: []\nautonomy: review\n'),
+    });
+    const over = tmpTree({
+      gsoc: prof('layer: program\nrepos: ["example-org/*"]\n'),
+      acme: prof('layer: org\nautonomy: trusted\nautonomy_cap: trusted\n'),
+    });
+    const ps = loadProfiles([pub, over]);
+    expect(ps.find(p => p.name === 'gsoc')).toMatchObject({ autonomyCap: 'review' });
+    expect(ps.find(p => p.name === 'gsoc')!.autonomy).toBeUndefined();
+    expect(ps.find(p => p.name === 'acme')).toMatchObject({ autonomy: 'trusted', autonomyCap: 'trusted' });
+  });
+
+  it('overlay merge: a cap can only be lowered, never raised; the lowest across every folder applies', () => {
+    const pub = tmpTree({ gsoc: prof('layer: program\nrepos: []\nautonomy_cap: review\n') });
+    const raise = tmpTree({ gsoc: prof('layer: program\nrepos: ["example-org/*"]\nautonomy_cap: full\n') });
+    const lower = tmpTree({ gsoc: prof('layer: program\nautonomy_cap: ask\n') });
+    expect(loadProfiles([pub, raise]).find(p => p.name === 'gsoc')!.autonomyCap).toBe('review');
+    expect(loadProfiles([raise, pub]).find(p => p.name === 'gsoc')!.autonomyCap).toBe('review');
+    expect(loadProfiles([pub, lower]).find(p => p.name === 'gsoc')!.autonomyCap).toBe('ask');
+    expect(loadProfiles([lower, raise, pub]).find(p => p.name === 'gsoc')!.autonomyCap).toBe('ask');
+    const ps = loadProfiles([pub, raise]);
+    expect(resolveAutonomy(matchProfiles(ps, { repo: 'example-org/x' }), 'full'))
+      .toEqual({ level: 'review', source: 'config', cap: 'review', capSource: 'profile:gsoc' });
   });
 });

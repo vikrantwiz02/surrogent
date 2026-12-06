@@ -1,4 +1,11 @@
 attribution: ask
+# How much a run does outward without asking: ask (every push, PR and comment
+# waits for your yes), review (pushes to your own repositories run, the rest is
+# asked once), trusted (also opens draft PRs in your own repositories), full
+# (reserved, acts as trusted). A profile's `autonomy` in match.yaml overrides
+# this; its `autonomy_cap` limits it. See the README, "Autonomy levels".
+autonomy:
+  default: ask
 profileDirs:
   - ~/.surrogent/public/profiles
 roles:
