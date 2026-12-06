@@ -850,8 +850,12 @@ if [ -n "$cache_root" ] && [ -z "$cache_err" ]; then
 fi
 # Repository caches unused for 14 days are removed, at most once a day. Only folders named
 # like a key, real folders owned by this user, are considered; the current one never.
+# The last-used stamps sit in the cache root (.used-<key>), which checks cannot write, so
+# nothing a check plants in its own cache folder is ever followed here.
 if [ -n "$check_cache" ] && [ -z "$cache_err" ]; then
-  touch "$check_cache/.last-used" 2>/dev/null
+  used="$cache_root/.used-$key"
+  if [ -L "$used" ] || { [ -e "$used" ] && [ ! -f "$used" ]; }; then rm -f "$used"; fi
+  : > "$used" 2>/dev/null
   stamp="$cache_root/.pruned"
   if [ ! -e "$stamp" ] || [ -n "$(find "$stamp" -maxdepth 0 -mtime +0 2>/dev/null)" ]; then
     : > "$stamp" 2>/dev/null
@@ -860,8 +864,8 @@ if [ -n "$check_cache" ] && [ -z "$cache_err" ]; then
       [[ "$n" =~ ^[0-9a-f]{16}$ ]] || continue
       [ "$d" = "$check_cache" ] && continue
       [ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ] || continue
-      ref="$d/.last-used"; [ -e "$ref" ] || ref=$d
-      [ -n "$(find "$ref" -maxdepth 0 -mtime +14 2>/dev/null)" ] && rmtree "$d"
+      ref="$cache_root/.used-$n"; [ -f "$ref" ] && [ ! -L "$ref" ] || ref=$d
+      if [ -n "$(find "$ref" -maxdepth 0 -mtime +14 2>/dev/null)" ]; then rmtree "$d"; rm -f "$cache_root/.used-$n"; fi
     done
   fi
 fi

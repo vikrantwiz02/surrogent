@@ -1157,13 +1157,14 @@ SH
   old="$croot/0123456789abcdef"; fresh="$croot/fedcba9876543210"; other="$croot/keep-me"
   mkdir -p "$old/go-mod/x" "$fresh" "$other"; chmod 700 "$old" "$fresh"
   echo f > "$old/go-mod/x/ro.txt"; chmod 444 "$old/go-mod/x/ro.txt"; chmod 555 "$old/go-mod/x"
-  touch -t 202001010000 "$old/.last-used" "$other"; touch "$fresh/.last-used"
+  touch -t 202001010000 "$croot/.used-0123456789abcdef" "$other"; touch "$croot/.used-fedcba9876543210"
+  ln -s "$tmp/t6-outside" "$fresh/.last-used"
   rm -f "$croot/.pruned"
   set +e; env -u SURROGENT_CHECK_CACHE HOME="$t1h" SURROGENT_REAL_HOME="$t1h" "$scripts/run-checks.sh" "$repo" true >/dev/null 2>&1; set -e
-  [ ! -e "$old" ] && [ -d "$fresh" ] && [ -d "$other" ] && [ -e "$croot/.pruned" ] \
-    && ok "check cache: a repository cache unused for 14 days is removed (read-only files too); fresh ones and other names stay" \
+  [ ! -e "$old" ] && [ -d "$fresh" ] && [ -d "$other" ] && [ -e "$croot/.pruned" ] && [ ! -e "$tmp/t6-outside" ] \
+    && ok "check cache: a repository cache unused for 14 days is removed (read-only files too); fresh ones and other names stay; a link planted in a cache is never followed" \
     || bad "check cache prune: old=$([ -e "$old" ] && echo kept) fresh=$([ -d "$fresh" ] && echo kept) other=$([ -d "$other" ] && echo kept)"
-  mkdir -p "$old"; chmod 700 "$old"; touch -t 202001010000 "$old/.last-used"
+  mkdir -p "$old"; chmod 700 "$old"; touch -t 202001010000 "$croot/.used-0123456789abcdef"
   set +e; env -u SURROGENT_CHECK_CACHE HOME="$t1h" SURROGENT_REAL_HOME="$t1h" "$scripts/run-checks.sh" "$repo" true >/dev/null 2>&1; set -e
   [ -d "$old" ] && ok "check cache: pruning runs at most once a day" || bad "check cache prune ran twice in a day"
   rm -rf "$old" "$other"
@@ -1238,7 +1239,7 @@ fi
 
 # --- W1: run-checks.sh itself never removes, copies or makes anything in the work tree ---
 bad_ops=$(grep -nE '(^|[^[:alnum:]_-])(rm|cp|mv|mkdir|ln)[[:space:]]' "$scripts/run-checks.sh" | grep -vE '^[0-9]+:[[:space:]]*#' \
-  | grep -vE 'rm -rf "\$priv"|rm -rf "\$fakehome"|rm -f "\$log"|mkdir -p "\$md"|mkdir -p "\$cache_root"|mkdir "\$check_cache"|mkdir "\$ctmp/.bin"|rmtree\(\) \{ .*rm -rf "\$1"|mktemp' || true)
+  | grep -vE 'rm -rf "\$priv"|rm -rf "\$fakehome"|rm -f "\$log"|mkdir -p "\$md"|mkdir -p "\$cache_root"|mkdir "\$check_cache"|mkdir "\$ctmp/.bin"|rmtree\(\) \{ .*rm -rf "\$1"|rm -f "\$used"|rm -f "\$cache_root/\.used-\$n"|mktemp' || true)
 [ -z "$bad_ops" ] && ok "run-checks.sh: no rm, cp, mv, mkdir or ln outside its private folder, the checks' temp folder, temp HOME, log, marker folder and cache" \
   || bad "run-checks.sh file operations: $bad_ops"
 
