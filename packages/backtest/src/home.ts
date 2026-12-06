@@ -1,4 +1,4 @@
-import { mkdtempSync, realpathSync, rmSync, existsSync } from 'node:fs';
+import { cpSync, existsSync, lstatSync, mkdtempSync, realpathSync, rmSync, unlinkSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -48,6 +48,14 @@ export async function prepareHome(opts: HomeOptions = {}): Promise<HermeticHome>
     const args = [installer, ...(opts.overlay ? ['--overlay', resolve(opts.overlay)] : [])];
     const r = await execa('bash', args, { env, extendEnv: false, reject: false, stdin: 'ignore' });
     if (r.exitCode !== 0) throw new Error(`install.sh failed for the backtest home (exit ${r.exitCode}): ${r.stderr || r.stdout}`);
+    // install.sh links ~/.surrogent/lessons to the overlay's lessons. A backtest run must read the
+    // owner's lessons but never write into them, so it gets a copy instead of the link.
+    const lessons = join(home, '.surrogent', 'lessons');
+    if (existsSync(lessons) && lstatSync(lessons).isSymbolicLink()) {
+      const target = realpathSync(lessons);
+      unlinkSync(lessons);
+      cpSync(target, lessons, { recursive: true, dereference: true });
+    }
     return { home, cleanup };
   } catch (e) {
     cleanup();
