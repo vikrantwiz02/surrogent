@@ -103,7 +103,7 @@ describe('claude invocation hardening', () => {
     expect(Object.keys(env).sort()).toEqual(['ANTHROPIC_API_KEY', 'GH_CONFIG_DIR', 'GH_ENTERPRISE_TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0', 'GIT_CONFIG_KEY_1',
       'GIT_CONFIG_KEY_2', 'GIT_CONFIG_KEY_3', 'GIT_CONFIG_KEY_4', 'GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_VALUE_0', 'GIT_CONFIG_VALUE_1',
       'GIT_CONFIG_VALUE_2', 'GIT_CONFIG_VALUE_3', 'GIT_CONFIG_VALUE_4', 'GIT_TERMINAL_PROMPT', 'HOME', 'LANG', 'LC_ALL', 'LOGNAME', 'PATH',
-      'SHELL', 'SURROGENT_MODE', 'SURROGENT_RUN_DIR', 'TERM', 'TMPDIR', 'USER']);
+      'SHELL', 'SURROGENT_CHECKS_APPROVED', 'SURROGENT_MODE', 'SURROGENT_RUN_DIR', 'SURROGENT_UNATTENDED', 'TERM', 'TMPDIR', 'USER']);
     expect(env).toMatchObject({ GH_CONFIG_DIR: '/gh', SURROGENT_RUN_DIR: '/run', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_KEY_0: 'credential.helper', GIT_CONFIG_VALUE_0: '' });
     for (const k of ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN']) expect(env[k]).toBe('disabled-by-surrogent-backtest');
     expect(Object.values(env)).not.toEqual(expect.arrayContaining(['c', 'd', '/s']));
@@ -147,6 +147,11 @@ describe('hermetic home, gh shim, proxies', () => {
       { runDir: '/r', ghConfigDir: '/g' });
     for (const k of ['HTTPS_PROXY', 'https_proxy', 'NO_PROXY', 'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'SSL_CERT_DIR']) expect(env[k]).toBeDefined();
     expect(env.ALL_PROXY).toBeUndefined();
+  });
+  it('marks the run unattended with checks approved, so the skill never stops to ask', () => {
+    const env = buildEnv({ PATH: '/bin', SURROGENT_UNATTENDED: '0' }, { runDir: '/r', ghConfigDir: '/g' });
+    expect(env.SURROGENT_UNATTENDED).toBe('1');
+    expect(env.SURROGENT_CHECKS_APPROVED).toBe('1');
   });
   it('shim dir comes before the parent PATH', () => {
     expect(buildEnv({ PATH: '/usr/bin' }, { runDir: '/r', ghConfigDir: '/g', shimDir: '/shim' }).PATH).toBe('/shim:/usr/bin');

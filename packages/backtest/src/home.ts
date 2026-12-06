@@ -1,4 +1,4 @@
-import { mkdtempSync, realpathSync, rmSync, existsSync } from 'node:fs';
+import { cpSync, existsSync, lstatSync, mkdtempSync, readdirSync, realpathSync, rmSync, unlinkSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -48,9 +48,29 @@ export async function prepareHome(opts: HomeOptions = {}): Promise<HermeticHome>
     const args = [installer, ...(opts.overlay ? ['--overlay', resolve(opts.overlay)] : [])];
     const r = await execa('bash', args, { env, extendEnv: false, reject: false, stdin: 'ignore' });
     if (r.exitCode !== 0) throw new Error(`install.sh failed for the backtest home (exit ${r.exitCode}): ${r.stderr || r.stdout}`);
+    if (opts.overlay) detachOverlay(join(home, '.surrogent'), realpathSync(resolve(opts.overlay)));
     return { home, cleanup };
   } catch (e) {
     cleanup();
     throw e;
+  }
+}
+
+/**
+ * install.sh links ~/.surrogent/personal, config.yaml and lessons into the owner's private overlay.
+ * A backtest run may read them but must never write into them, so every top-level link that
+ * resolves into the overlay is replaced by a copy. The copy leaves out the overlay's .git and
+ * backtest/ folders (git history and the task files, which name the fix commits).
+ */
+export function detachOverlay(surDir: string, overlayReal: string): void {
+  const inside = (p: string) => p === overlayReal || p.startsWith(overlayReal + '/');
+  for (const name of readdirSync(surDir)) {
+    const link = join(surDir, name);
+    if (!lstatSync(link).isSymbolicLink()) continue;
+    const target = realpathSync(link);
+    if (!inside(target)) continue;
+    unlinkSync(link);
+    const skip = new Set([join(overlayReal, '.git'), join(overlayReal, 'backtest')]);
+    cpSync(target, link, { recursive: true, dereference: true, filter: (src) => !skip.has(src) });
   }
 }

@@ -66,6 +66,9 @@ export function buildEnv(parent: NodeJS.ProcessEnv, parts: EnvParts): Record<str
   const auth = AUTH_VARS.find((k) => parent[k]);
   if (auth) env[auth] = parent[auth]!;
   env.SURROGENT_MODE = 'backtest';
+  // Nobody answers in a backtest: the skill must never ask, and the harness's checks are approved.
+  env.SURROGENT_UNATTENDED = '1';
+  env.SURROGENT_CHECKS_APPROVED = '1';
   env.SURROGENT_RUN_DIR = parts.runDir;
   // The snapshot has no remote (so the fix cannot be fetched); the skill reads the repo from here.
   if (parts.repo) env.SURROGENT_REPO = parts.repo;
