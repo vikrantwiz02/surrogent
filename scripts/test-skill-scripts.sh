@@ -1589,6 +1589,14 @@ case "$mk" in "$ct"/*) inmk=1 ;; *) inmk=0 ;; esac
   && ok "run-checks.sh: checks get a private TMPDIR (mktemp lands inside it) that is removed when they end, read-only files too" \
   || bad "private TMPDIR: tmp=$ct mk=$mk exists=$([ -e "$ct" ] && echo yes)"
 
+# --- the checks' TMPDIR is short enough for a Unix socket (macOS allows about 104 bytes) ---
+set +e
+o=$("$scripts/run-checks.sh" "$repo" python3 -c 'import os, socket, tempfile; d = tempfile.mkdtemp(prefix="pymp-"); s = socket.socket(socket.AF_UNIX); s.bind(os.path.join(d, "listener-" + "x" * 8)); print("bound", len(os.environ["TMPDIR"]))' 2>/dev/null)
+set -e
+t=$(field "$o" j.logTail)
+grep -q '^bound' <<< "$t" && ok "run-checks.sh: the checks' TMPDIR is short enough for a Unix socket (multiprocessing, black)" \
+  || bad "short TMPDIR: $t"
+
 # --- saving and resuming a run: run-state.sh and surrogent-run have their own suite ---
 if bash "$here/test-resume.sh" > "$tmp/test-resume.log" 2>&1; then ok "test-resume.sh: $(tail -n 1 "$tmp/test-resume.log")"
 else bad "test-resume.sh: $(grep -E '^FAIL|passed,' "$tmp/test-resume.log")"; fi
