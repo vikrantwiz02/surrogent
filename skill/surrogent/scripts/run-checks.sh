@@ -71,7 +71,7 @@
 #        dir or the worktree's .git gitfile;
 #      - temp: $TMPDIR, the temp HOME, /tmp (/private/tmp) and, on macOS, this user's
 #        temp folder (getconf DARWIN_USER_TEMP_DIR, …/T; not its siblings C/ and X/).
-#        Checks get TMPDIR set to a folder of their own (run-checks-tmp.*) that is
+#        Checks get TMPDIR set to a short folder of their own (/tmp/sgc.*) that is
 #        removed when they end, with a mktemp on macOS that honours it;
 #      - /dev/null, /dev/zero, /dev/tty, /dev/ttys*, /dev/fd/*, /dev/ptmx,
 #        /dev/random, /dev/urandom and /dev/dtracehelper;
@@ -260,7 +260,12 @@ log="$priv/log"; : > "$log"
 # The checks' own TMPDIR: private to this run and removed when it ends, so throwaway
 # installs a check makes there (a venv from mktemp -d, say) never pile up in the temp
 # folder. It is separate from $priv, which checks may not touch.
-ctmp=$(mktemp -d "${ptmp%/}/run-checks-tmp.XXXXXX") || { echo "run-checks.sh: cannot make a temp folder for the checks" >&2; rm -rf "$priv"; exit 2; }
+# It lives under /tmp with a short name: Unix socket paths are limited to about 104 bytes,
+# and tools that make sockets in TMPDIR (Python's multiprocessing, so black) fail under
+# the long per-user temp folder. Only in the tests' TMPDIR-only mode is $TMPDIR used.
+cbase=/tmp
+if [ "${SURROGENT_CHECKS_TEST_TMPDIR_ONLY:-}" = "1" ] || [ ! -d /tmp ] || [ ! -w /tmp ]; then cbase=$ptmp; fi
+ctmp=$(mktemp -d "${cbase%/}/sgc.XXXXXX") || { echo "run-checks.sh: cannot make a temp folder for the checks" >&2; rm -rf "$priv"; exit 2; }
 ctmp=$(cd "$ctmp" && pwd -P) && chmod 700 "$ctmp"
 # macOS's mktemp ignores TMPDIR (it uses the user temp folder), so checks get one that
 # honours it, first on their PATH; with a template of its own, the real one runs unchanged.
