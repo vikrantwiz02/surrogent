@@ -45,11 +45,12 @@
 #   <body-file> must resolve, with no symlink at any level, to a regular file of at most 64 KB
 #   inside <run>/proposals/. Runs exactly
 #     gh pr create --draft --repo=<base-repo> --head=<head> --base=<base-branch> --title=<title> --body-file=<body-file>
-#   after checking the title and body for mentions, references and links (below) and with
+#   after checking the title and body: they may contain no @ at all, no < (HTML) and no HTML
+#   entity (&#64;, &#x40;, &commat;), with no exemption; then references and links (below) and
 #   `surrogent-brain check-text`.
-# Mentions, references, links: on the raw text, an @ followed by [A-Za-z0-9-] at the start of a
-#   line or after a non-word character is a mention (GitHub's rule; first.last@example.com
-#   passes, user-@x.com is refused), owner/repo#N is a cross-repository reference, and github.com/<x> with <x> not the
+# Mentions in commit messages, references, links: an @ followed by [A-Za-z0-9-] at the start of
+#   a line or after a non-word character is a mention (GitHub's rule, on the raw text;
+#   first.last@example.com passes, user-@x.com is refused), owner/repo#N is a cross-repository reference, and github.com/<x> with <x> not the
 #   login is a link to another owner. Any of them refuses.
 #
 # Every push and draft-pr, and every refusal, is appended to <run>/actions.md under
@@ -199,13 +200,22 @@ valid_branch() {
   case "$1" in refs/*|*..*) return 1 ;; esac
   git check-ref-format "refs/heads/$1" 2>/dev/null
 }
-# check_text <what> <text>: refuses mentions, cross-repository references, links to GitHub
-# repositories of other owners, and anything `check-text` finds (AI attribution, secrets).
+# check_text <what> <text> <pr|commit>: refuses mentions, cross-repository references, links to
+# GitHub repositories of other owners, and anything `check-text` finds (AI attribution, secrets).
+# pr (a draft PR's title and body, which GitHub renders as Markdown and HTML): any @, any < and
+# any HTML entity are refused, with no exemption and no normalisation, so neither an entity
+# (&#64;), a tag nor emphasis (_@user) can carry a mention. commit (commit messages, which GitHub
+# does not render as HTML): GitHub's mention rule on the raw text, so first.last@example.com in
+# a Signed-off-by trailer passes.
 check_text() {
   local what=$1 text=$2 o
-  # GitHub's rule, on the raw text (nothing is removed first, so nothing can hide a mention):
-  # an email such as first.last@example.com passes because a word character precedes its @.
-  grep -Eq '(^|[^A-Za-z0-9_])@[A-Za-z0-9-]' <<< "$text" && refuse "$what has an @mention"
+  if [ "$3" = pr ]; then
+    [[ "$text" == *@* ]] && refuse "$what has an @ (automatic draft PRs may contain none)"
+    [[ "$text" == *'<'* ]] && refuse "$what has a < (automatic draft PRs may contain no HTML)"
+    grep -Eq '&#?[A-Za-z0-9]+;' <<< "$text" && refuse "$what has an HTML entity (automatic draft PRs may contain none)"
+  else
+    grep -Eq '(^|[^A-Za-z0-9_])@[A-Za-z0-9-]' <<< "$text" && refuse "$what has an @mention"
+  fi
   grep -Eq '[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[0-9]+' <<< "$text" && refuse "$what references another repository (owner/repo#N)"
   while IFS= read -r o; do
     [ -z "$o" ] && continue
@@ -255,7 +265,7 @@ if [ "$action" = push ]; then
     newlist=()
     while IFS= read -r sha; do [ -n "$sha" ] && newlist+=("$sha"); done <<< "$new"
     msgs=$("$sgit" -C "$wt" log --no-walk=unsorted --format=%B "${newlist[@]}") || refuse "cannot read the new commits' messages"
-    check_text "a commit message" "$msgs"
+    check_text "a commit message" "$msgs" commit
     diffs=$("$sgit" -C "$wt" log --no-walk=unsorted --format= -p --diff-merges=first-parent "${newlist[@]}") \
       || refuse "cannot read the new commits' diffs"
     printf '%s\n' "$diffs" | "$brain" check-diff > /dev/null 2>&1 || refuse "a new commit's diff has a secret (check-diff)"
@@ -296,8 +306,8 @@ else
   size=$(wc -c < "$p" | tr -d ' ')
   [ "$size" -le 65536 ] || refuse "the body file is over 64 KB ($size bytes)"
   body=$p
-  check_text "the title" "$title"
-  check_text "the body" "$(cat "$body")"
+  check_text "the title" "$title" pr
+  check_text "the body" "$(cat "$body")" pr
   cmd=(gh pr create --draft "--repo=$base_repo" "--head=$head" "--base=$base_branch" "--title=$title" "--body-file=$body")
 fi
 

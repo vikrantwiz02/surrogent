@@ -239,7 +239,7 @@ PUSH_RUN=$r refused_push "no upstream-shas.txt" "$r/worktree" "$url" feature-x
 
 # --- draft-pr ---
 body="$run/proposals/1-pr-body.md"
-printf 'Fixes #3.\n\nSee https://github.com/Me-Dev/proj/pull/2, reported by t@example.com.\n' > "$body"
+printf 'Fixes #3.\n\nSee https://github.com/Me-Dev/proj/pull/2 (plain text: no at sign, HTML or entities).\n' > "$body"
 setcfg trusted; auto "$run" trusted
 : > "$GH_STUB_LOG"
 set +e; out=$("$aa" draft-pr "$run" -- Me-Dev/proj me-dev:feature-x main "Fix the parser" "$body" 2>&1); code=$?; set -e
@@ -268,15 +268,22 @@ refused_pr "an @mention at the start of a line" Me-Dev/proj feature-x main "Fix"
 refused_pr "an @mention in parentheses" Me-Dev/proj feature-x main "Fix" "$(pb b2.md 'Fix (thanks @someone)')"
 refused_pr "an @mention after punctuation" Me-Dev/proj feature-x main "Fix" "$(pb b3.md 'Fix,@someone')"
 refused_pr "a team mention" Me-Dev/proj feature-x main "Fix" "$(pb b4.md 'cc @org/team')"
-refused_pr "an @mention after an opening parenthesis" Me-Dev/proj feature-x main "Fix" "$(pb b8.md 'Fix (@user')"
-refused_pr "an @mention after a full stop" Me-Dev/proj feature-x main "Fix" "$(pb b9.md 'Fixed.@user')"
-refused_pr "an @mention after a hyphen" Me-Dev/proj feature-x main "Fix" "$(pb b10.md 'Fix -@user')"
-refused_pr "an @mention in quotes" Me-Dev/proj feature-x main "Fix" "$(pb b11.md 'as "@user" said')"
-refused_pr "an @mention hidden in a pseudo-address (x.(@user).io)" Me-Dev/proj feature-x main "Fix" "$(pb b12.md 'mail x.(@user).io')"
+# A draft PR's title and body may hold no @ at all, no HTML (<) and no HTML entity: nothing to
+# normalise, so nothing can smuggle a mention past the check.
+refused_pr "_@user (Markdown emphasis)" Me-Dev/proj feature-x main "Fix" "$(pb b8.md 'Fix _@user_')"
+refused_pr "an email address in the body" Me-Dev/proj feature-x main "Fix" "$(pb b9.md 'Reported by a@b.com')"
+refused_pr "an email address in the title" Me-Dev/proj feature-x main "Fix for first.last@example.com" "$body"
+refused_pr "the entity &#64;" Me-Dev/proj feature-x main "Fix" "$(pb b10.md 'cc &#64;user')"
+refused_pr "the entity &#x40;" Me-Dev/proj feature-x main "Fix" "$(pb b11.md 'cc &#x40;user')"
+refused_pr "the entity &commat;" Me-Dev/proj feature-x main "Fix" "$(pb b12.md 'cc &commat;user')"
+refused_pr "an entity in the title" Me-Dev/proj feature-x main "Fix &amp; tidy" "$body"
+refused_pr "an HTML tag around an @" Me-Dev/proj feature-x main "Fix" "$(pb b13.md 'cc <span>@</span>user')"
+refused_pr "an HTML comment" Me-Dev/proj feature-x main "Fix" "$(pb b14.md 'Fix <!-- --> it')"
+refused_pr "a < in the title" Me-Dev/proj feature-x main "Fix a < b" "$body"
 : > "$GH_STUB_LOG"
-"$aa" draft-pr "$run" -- Me-Dev/proj feature-x main "Fix" "$(pb ok-emails.md 'Thanks first.last@example.com and a_b@x.io')" > /dev/null 2>&1 \
-  && grep -q '^pr|create' "$GH_STUB_LOG" && ok "draft-pr: email addresses (first.last@example.com, a_b@x.io) are not mentions" \
-  || bad "draft-pr with email addresses refused"
+"$aa" draft-pr "$run" -- Me-Dev/proj feature-x main "Fix the parser: a > b & c" "$(pb ok-plain.md 'Plain text, a > b & c, 100% #3 fixed.')" > /dev/null 2>&1 \
+  && grep -q '^pr|create' "$GH_STUB_LOG" && ok "draft-pr: plain text (with > and a lone &) passes" \
+  || bad "draft-pr with plain text refused"
 refused_pr "a cross-repository reference in the body" Me-Dev/proj feature-x main "Fix" "$(pb b5.md 'Fixes other-org/proj#12.')"
 refused_pr "a cross-repository reference in the title" Me-Dev/proj feature-x main "Fix other-org/proj#12" "$body"
 refused_pr "a link to a repository the owner does not own" Me-Dev/proj feature-x main "Fix" "$(pb b6.md 'See https://github.com/other-org/proj/issues/3.')"
