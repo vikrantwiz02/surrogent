@@ -1023,6 +1023,29 @@ reap "$pgdir/k1"
 # The watcher also removes run-checks.sh's temp files (its EXIT trap never ran).
 for _ in $(seq 1 30); do [ -z "$(find "$scratch" -mindepth 1 -maxdepth 1)" ] && break; sleep 0.1; done
 
+# --- Linux: the check-cache mode is read with GNU stat ---
+# GNU stat takes -f as "file system": it fails on the format %Lp but still prints the
+# file system's details for the folder, which must not end up in the mode read.
+gsrepo="$tmp/gnustat"; newrepo "$gsrepo"
+# shellcheck disable=SC2329  # invoked by run-checks.sh through the exported function
+stat() {
+  if [ "$1" = -c ]; then shift 2; /usr/bin/stat -c %a "$@" 2>/dev/null || /usr/bin/stat -f %Lp "$@"; return; fi
+  echo "stat: cannot read file system information for '$2': No such file or directory" >&2
+  printf '  File: "%s"\n    ID: 108bbe50f20efefc Namelen: 255     Type: ext2/ext3\n' "$3"; return 1
+}; export -f stat
+for gsm in 700 755; do
+  mkdir -p "$tmp/gscache-$gsm"; chmod "$gsm" "$tmp/gscache-$gsm"
+  code=0; out=$(cd "$gsrepo" && SURROGENT_CHECK_CACHE="$tmp/gscache-$gsm" "$scripts/run-checks.sh" "$gsrepo" bash -c 'echo gnu-stat-ran' 2>"$tmp/gs.err") || code=$?
+  if [ "$gsm" = 700 ]; then
+    [ "$code" -eq 0 ] && [[ "$(field "$out" j.logTail)" == *gnu-stat-ran* ]] \
+      && ok "linux: a private check-cache (mode 700) is accepted with GNU stat" || bad "linux GNU stat 700 (exit $code): $out $(cat "$tmp/gs.err")"
+  else
+    [ "$code" -ne 0 ] && [[ "$out" != *gnu-stat-ran* ]] && grep -qF "is not mode 700 (it is 755)" "$tmp/gs.err" \
+      && ok "linux: a check-cache with mode 755 is still refused with GNU stat, naming the mode" || bad "linux GNU stat 755 (exit $code): $out $(cat "$tmp/gs.err")"
+  fi
+done
+unset -f stat
+
 # --- Linux: real-HOME mode is refused (the bwrap masks only cover paths that exist) ---
 # run-checks.sh runs its own commands from the system folders only, so the fake uname is
 # an exported shell function (bash imports those from the environment).

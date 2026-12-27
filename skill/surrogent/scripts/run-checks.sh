@@ -815,7 +815,9 @@ cache_bad() { # cache_bad <folder>: prints why the folder cannot be the cache, o
   if [ -L "$d" ]; then echo "is a symlink"; return; fi
   [ -d "$d" ] || { echo "is not a folder"; return; }
   [ -O "$d" ] || { echo "is not owned by you"; return; }
-  m=$(stat -f %Lp "$d" 2>/dev/null || stat -c %a "$d" 2>/dev/null)
+  # GNU form first: BSD stat rejects -c and prints nothing, but GNU stat takes -f as
+  # "file system" and prints its details even though it fails.
+  m=$(stat -c %a "$d" 2>/dev/null || stat -f %Lp "$d" 2>/dev/null)
   [ "$m" = 700 ] || { echo "is not mode 700 (it is $m)"; return; }
   e="$(cd "$(dirname "$d")" 2>/dev/null && pwd -P)/$(basename "$d")"
   a=$(cd "$d" 2>/dev/null && pwd -P)
